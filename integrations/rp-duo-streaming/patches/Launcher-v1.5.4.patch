@@ -1,0 +1,998 @@
+diff --git a/.github/workflows/build-mac-app.yml b/.github/workflows/build-mac-app.yml
+index c4914610da3d07e34a0ed02935daaf283b7d29c5..73001ac57c37ec7a3ae2bd36897da5c6541582e7 100644
+--- a/.github/workflows/build-mac-app.yml
++++ b/.github/workflows/build-mac-app.yml
+@@ -381,6 +381,7 @@ jobs:
+           # the bundled engine (own_compilers.py exit code 1). sign_engine_tree.sh signs only a Mach-O file without any signature and checks the rest.
+           ditto "$RUNNER_TEMP/engine-tree" "$APP/Contents/Resources/engine"
+           tools/sign_engine_tree.sh "$APP/Contents/Resources/engine" "$RUNNER_TEMP/engine-tree"
++          bash ../integrations/rp-duo-streaming/bundle-mac-engine.sh "$RUNNER_TEMP/engine-tree" "$APP/Contents/Resources"
+           # The iPhone shell's Swift package: build_shell.sh links it by DM_SHELL_PACKAGE and the launcher passes this folder (the engine has
+           # none since #214). The step runs in frontend/, the package is one level up. No .build or .swiftpm.
+           rsync -a --exclude .build --exclude .swiftpm ../frontend-ios/ "$APP/Contents/Resources/frontend-ios/"
+diff --git a/BUILDING.md b/BUILDING.md
+index 6b890eb449ccf772682299129e94a6e47e24cebe..532822b8f87d4dd1ec099e72d148c2f58a8cc644 100644
+--- a/BUILDING.md
++++ b/BUILDING.md
+@@ -2,6 +2,12 @@
+ 
+ The launcher (see the [README](README.md)) runs the same scripts a terminal does. This page is the by-hand route, for advanced users, for development, or when the launcher is not an option: the tools, your `prod.keys`, and the IPA built from a terminal. Contributing rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
+ 
++## Build an RP Duo direct streaming game with raw haptics
++
++Use the ordinary Mac build flow in NX2Apple with the bundled RP Duo engine. This branch's `tools/try-local` and macOS packaging workflow bundle the variant for the matching 1.4.0 engine. For manual app assembly, run `integrations/rp-duo-streaming/bundle-mac-engine.sh` with the engine tree and the app's `Contents/Resources` directory. To maintain an existing legacy bundle, rebuild its `dmhost` for the exact game version and shader chain, then sign the bundle. [Patch order and build instructions](integrations/rp-duo-streaming/README.md#direct-game-video-on-macos)
++
++Run `strings` on the game's `Contents/MacOS/dmhost` and check for `DM_RP_DUO_RAW_HAPTICS`. With the corresponding Sunshine and Artemis builds, look for `player 1 uses RP Duo direct four-band stream` in the game log. Verify gamepad input, a weak effect, a short pulse, and vibration stopping. Playback uses the firmware's exposed actuator capabilities. [Protocol and verification fields](integrations/rp-duo-streaming/PROTOCOL.md)
++
+ ## Get the tools
+ 
+ This is the command-line route the launcher drives for you. The build is upstream's. Follow upstream's [README](https://github.com/seedds/nxnative) to install Xcode, Homebrew tools and the Python packages, then pack an IPA.
+diff --git a/BUILDING.zh-CN.md b/BUILDING.zh-CN.md
+index 5a87c041b0cfb1135a876552276d044fb1ba29da..34762ad5286917eea24e5e9448225907badc5ec2 100644
+--- a/BUILDING.zh-CN.md
++++ b/BUILDING.zh-CN.md
+@@ -2,6 +2,12 @@
+ 
+ 启动器（见 [README.zh-CN.md](README.zh-CN.md)）运行的就是终端里的这些脚本。本页是手动路线，给进阶用户、开发，或启动器用不了的时候：工具、你的 `prod.keys`，以及在终端里构建 IPA。贡献规则见 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)。
+ 
++## 构建带原始震动的 RP Duo 直传游戏
++
++在带 RP Duo 构建引擎的 NX2Apple 中，按普通流程构建 Mac 游戏。此分支的 `tools/try-local` 和 macOS 打包工作流会为配套的 1.4.0 引擎自动打包直传版本。手动打包启动器可调用 `integrations/rp-duo-streaming/bundle-mac-engine.sh`，传入引擎树和应用的 `Contents/Resources` 目录。维护已打包的旧游戏时，用该游戏版本和着色器链对应的引擎重建其 `dmhost`，按旧版顺序应用补丁并重新签名游戏包。[补丁顺序与构建命令](integrations/rp-duo-streaming/README.md#direct-game-video-on-macos)
++
++产物检查时，对游戏包的 `Contents/MacOS/dmhost` 运行 `strings`，确认包含 `DM_RP_DUO_RAW_HAPTICS`。用配套 Sunshine 和 Artemis 串流，确认游戏日志出现 `player 1 uses RP Duo direct four-band stream`。回归时检查游戏手柄输入、弱震动、短脉冲和停振各一次。Duo 的马达输出随固件公开能力，现用固件按原始脉冲节奏播放。[协议与验收字段](integrations/rp-duo-streaming/PROTOCOL.md)
++
+ ## 取得工具
+ 
+ 归档功能不改变正常构建流程。按上游的 [README](https://github.com/seedds/nxnative) 安装 Xcode、
+diff --git a/frontend/Sources/NX2Apple/DirectGameSession.swift b/frontend/Sources/NX2Apple/DirectGameSession.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..40a9ea071b8a37a4a4d50377ae9b97df2dfbbc11
+--- /dev/null
++++ b/frontend/Sources/NX2Apple/DirectGameSession.swift
+@@ -0,0 +1,144 @@
++import Darwin
++import Foundation
++import Combine
++
++/// The native launcher belongs to the direct-only Sunshine process. A disconnected client leaves it running.
++struct DirectGameProcess: Equatable, Sendable {
++    let appPath: String
++    private let pid: pid_t
++    private let parent: pid_t
++    private let started: UInt64
++    private let microseconds: UInt64
++
++    static func find(parent: pid_t) -> Self? {
++        children(of: parent).compactMap { game(pid: $0, parent: parent) }.first
++    }
++
++    static func sunshineExecutable() -> String? {
++        let configuration = DirectStream.stateDirectory.appendingPathComponent("org.nxnative.rpduo.direct.sunshine.plist")
++        guard let data = try? Data(contentsOf: configuration),
++              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
++              let arguments = plist["ProgramArguments"] as? [String], let path = arguments.first, !path.isEmpty
++        else { return nil }
++        return canonicalPath(path)
++    }
++
++    static func sunshinePID(executable: String) -> pid_t? {
++        processes().first { executablePath($0) == executable }
++    }
++
++    func matches(_ game: LibraryGame) -> Bool {
++        !game.appPath.isEmpty && Self.canonicalPath(game.appPath) == appPath
++    }
++
++    func stop() -> Bool {
++        guard Self.game(pid: pid, parent: parent) == self else { return true }
++        // The native launcher forwards SIGTERM to its dmhost child and waits for it to exit.
++        return kill(pid, SIGTERM) == 0 || errno == ESRCH
++    }
++
++    private static func game(pid: pid_t, parent: pid_t) -> Self? {
++        var info = proc_bsdinfo()
++        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
++        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
++              info.pbi_uid == getuid(), info.pbi_ppid == UInt32(parent),
++              let path = executablePath(pid)
++        else { return nil }
++        let executable = URL(fileURLWithPath: path)
++        let bin = executable.deletingLastPathComponent()
++        let contents = bin.deletingLastPathComponent()
++        let app = contents.deletingLastPathComponent()
++        guard bin.lastPathComponent == "MacOS", contents.lastPathComponent == "Contents",
++              app.pathExtension.lowercased() == "app",
++              let bundle = Bundle(url: app), let bundledExecutable = bundle.executableURL,
++              canonicalPath(bundledExecutable.path) == executable.path,
++              let appPath = canonicalPath(app.path),
++              bundle.object(forInfoDictionaryKey: "DMTitleID") is String
++        else { return nil }
++        return Self(appPath: appPath, pid: pid, parent: parent, started: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
++    }
++
++    static func canonicalPath(_ path: String) -> String? {
++        guard let resolved = realpath(path, nil) else { return nil }
++        defer { free(resolved) }
++        return String(cString: resolved)
++    }
++
++    static func executablePath(_ pid: pid_t) -> String? {
++        // Darwin's PROC_PIDPATHINFO_MAXSIZE is a complex C macro Swift cannot import.
++        var buffer = [CChar](repeating: 0, count: 4 * Int(PATH_MAX))
++        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
++        return String(cString: buffer)
++    }
++
++    private static func processes() -> [pid_t] {
++        list { proc_listallpids($0, $1) }
++    }
++
++    private static func children(of parent: pid_t) -> [pid_t] {
++        list { proc_listchildpids(parent, $0, $1) }
++    }
++
++    private static func list(_ read: (UnsafeMutableRawPointer?, Int32) -> Int32) -> [pid_t] {
++        var pids = [pid_t](repeating: 0, count: max(16, Int(read(nil, 0)) + 16))
++        while true {
++            let count = pids.withUnsafeMutableBytes { Int(read($0.baseAddress, Int32($0.count))) }
++            if count < pids.count { return pids.prefix(max(0, count)).filter { $0 > 0 } }
++            pids.append(contentsOf: repeatElement(0, count: pids.count))
++        }
++    }
++}
++
++@MainActor final class DirectGameSession: ObservableObject {
++    @Published private(set) var active: DirectGameProcess?
++    @Published private(set) var stopping = false
++    private var worker: Task<Void, Never>?
++    private var stopDeadline: ContinuousClock.Instant?
++
++    init(monitor: Bool = false) {
++        if monitor { startMonitoring() }
++    }
++
++    deinit { worker?.cancel() }
++
++    func startMonitoring() {
++        guard worker == nil else { return }
++        worker = Task.detached { [weak self] in
++            var sunshine: pid_t?
++            var executable: String?
++            while !Task.isCancelled {
++                if let pid = sunshine, DirectGameProcess.executablePath(pid) != executable { sunshine = nil }
++                if sunshine == nil {
++                    executable = DirectGameProcess.sunshineExecutable()
++                    sunshine = executable.flatMap(DirectGameProcess.sunshinePID)
++                }
++                let active = sunshine.flatMap(DirectGameProcess.find)
++                await self?.update(active)
++                try? await Task.sleep(nanoseconds: sunshine == nil ? 1_000_000_000 : 250_000_000)
++            }
++        }
++    }
++
++    private func update(_ process: DirectGameProcess?) {
++        LauncherGamepad.reserveForDirectStream(process != nil)
++        if active != process {
++            active = process
++            finishStopping()
++        } else if let stopDeadline, ContinuousClock.now >= stopDeadline {
++            finishStopping()
++        }
++    }
++
++    func stop() -> Bool {
++        guard let active, !stopping else { return true }
++        guard active.stop() else { return false }
++        stopDeadline = ContinuousClock.now + .seconds(5)
++        stopping = true
++        return true
++    }
++
++    private func finishStopping() {
++        stopDeadline = nil
++        if stopping { stopping = false }
++    }
++}
+diff --git a/frontend/Sources/NX2Apple/DirectStream.swift b/frontend/Sources/NX2Apple/DirectStream.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..224f0b2fa0648657cda6f996df2beb109985e95a
+--- /dev/null
++++ b/frontend/Sources/NX2Apple/DirectStream.swift
+@@ -0,0 +1,93 @@
++import Darwin
++import Foundation
++
++enum DirectStream {
++    static let preferenceKey = "RPDUO_DIRECT_DISPLAY"
++    static let displayValue = "rpduo-direct"
++    private static let frames = "org.nxnative.rpduo.direct.frames"
++    private static let sunshine = "org.nxnative.rpduo.direct.sunshine"
++    static let stateDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/sunshine/rp-duo-direct")
++
++    enum Failure: Error {
++        case unavailable, unsupported
++    }
++
++    struct Request: Codable {
++        var version = 1
++        let appPath: String
++        let environment: [String: String]
++    }
++
++    static func selected(_ game: LibraryGame) -> Bool {
++        game.launchOptions[preferenceKey] == "1"
++    }
++
++    static func hostSupportsDirect(_ app: URL) -> Bool {
++        let host = app.appendingPathComponent("Contents/MacOS/dmhost")
++        guard let data = try? Data(contentsOf: host, options: .mappedIfSafe) else { return false }
++        return ["DM_STREAM_RELAY", "DM_STREAM_AUDIO_SOCKET"].allSatisfy {
++            data.range(of: Data($0.utf8) + Data([0])) != nil
++        }
++    }
++
++    static func write(_ request: Request, in state: URL) throws {
++        let file = state.appendingPathComponent("selected-game.json")
++        let temporary = state.appendingPathComponent(".selected-game-\(UUID().uuidString)")
++        defer { try? FileManager.default.removeItem(at: temporary) }
++        let contents = try JSONEncoder().encode(request)
++        guard FileManager.default.createFile(atPath: temporary.path, contents: contents,
++                                             attributes: [.posixPermissions: 0o600]) else { throw Failure.unavailable }
++        guard rename(temporary.path, file.path) == 0 else { throw Failure.unavailable }
++    }
++
++    static func prepare(app: String, environment: [String: String]) async throws {
++        let path = URL(fileURLWithPath: app).resolvingSymlinksInPath()
++        guard hostSupportsDirect(path) else { throw Failure.unsupported }
++        let state = stateDirectory
++        let domain = "gui/\(getuid())"
++        for service in [frames, sunshine] {
++            let plist = state.appendingPathComponent(service + ".plist")
++            guard FileManager.default.isReadableFile(atPath: plist.path) else { throw Failure.unavailable }
++            if !run("/bin/launchctl", ["print", "\(domain)/\(service)"]) {
++                let started = run("/bin/launchctl", ["bootstrap", domain, plist.path])
++                guard started || run("/bin/launchctl", ["print", "\(domain)/\(service)"]) else { throw Failure.unavailable }
++            }
++        }
++        let driver = "/Applications/OpenJoystickDriver.app"
++        if FileManager.default.fileExists(atPath: driver) {
++            _ = run("/usr/bin/open", ["-g", "-a", driver])
++        }
++
++        let endpoint = URL(string: "http://127.0.0.1:48189/serverinfo")!
++        let configuration = URLSessionConfiguration.ephemeral
++        configuration.timeoutIntervalForRequest = 0.8
++        configuration.timeoutIntervalForResource = 0.8
++        let session = URLSession(configuration: configuration)
++        defer { session.invalidateAndCancel() }
++        for attempt in 0..<16 {
++            if let (_, response) = try? await session.data(from: endpoint),
++               (response as? HTTPURLResponse)?.statusCode == 200 {
++                try write(Request(appPath: path.path, environment: environment), in: state)
++                return
++            }
++            if attempt == 0 { _ = run("/bin/launchctl", ["kickstart", "\(domain)/\(sunshine)"]) }
++            try await Task.sleep(nanoseconds: 350_000_000)
++        }
++        throw Failure.unavailable
++    }
++
++    private static func run(_ executable: String, _ arguments: [String]) -> Bool {
++        let process = Process()
++        process.executableURL = URL(fileURLWithPath: executable)
++        process.arguments = arguments
++        process.standardOutput = FileHandle.nullDevice
++        process.standardError = FileHandle.nullDevice
++        do {
++            try process.run()
++            process.waitUntilExit()
++            return process.terminationStatus == 0
++        } catch {
++            return false
++        }
++    }
++}
+diff --git a/frontend/Sources/NX2Apple/GameStart.swift b/frontend/Sources/NX2Apple/GameStart.swift
+index dfcbcb8a4e41c34483471bfb51e6d88b42ff07c1..0c33ba20d19cb6394f702bf5188684413483dfcf 100644
+--- a/frontend/Sources/NX2Apple/GameStart.swift
++++ b/frontend/Sources/NX2Apple/GameStart.swift
+@@ -73,6 +73,20 @@ enum GameStart {
+             // Native multi-user sync + legacy save migration for nxnative (`DM_USER` + `<DM_SAVE>.users`);
+             // non-DmSaveEngine engines keep per-player isolated save folders.
+             if let player {
++                if engine is DmSaveEngine, usesLegacyPlayerSaves(app: game.appPath) {
++                    if !player.isDefault {
++                        let legacy = player.legacySaveFolder(base: base)
++                        try? FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
++                        environment[engine.saveKey] = legacy.path
++                        environment[engine.syncKey] = "0"
++                        if let key = engine.psoUserKey, environment[key] == nil {
++                            environment[key] = base.deletingLastPathComponent().appendingPathComponent("pso_user.tsv").path
++                        }
++                    } else if !player.name.isEmpty, environment["DM_NICK"] == nil {
++                        environment["DM_NICK"] = player.name
++                    }
++                    return environment
++                }
+                 if engine is DmSaveEngine {
+                     _ = PlayerSaveMigration.syncUsersAndMigrate(
+                         baseSave: base,
+@@ -88,6 +102,13 @@ enum GameStart {
+         return environment
+     }
+ 
++    /// Previous game bundles need their original per-player save root until they are rebuilt.
++    static func usesLegacyPlayerSaves(app: String) -> Bool {
++        let host = URL(fileURLWithPath: app).appendingPathComponent("Contents/MacOS/dmhost")
++        guard let data = try? Data(contentsOf: host, options: .mappedIfSafe) else { return false }
++        return data.range(of: Data("DM_USER\0".utf8)) == nil
++    }
++
+     /// Whether the game explicitly saved its own non-default `DM_KBD_PLAYER` choice (which takes precedence over the launcher global mode).
+     static func hasExplicitKeyboardPlayerChoice(store: SavedChoices, game: LibraryGame) -> Bool {
+         if let saved = (store.raw("DM_KBD_PLAYER") as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+diff --git a/frontend/Sources/NX2Apple/Gamepad.swift b/frontend/Sources/NX2Apple/Gamepad.swift
+index af63bb9ad6c89af53d3cd51326dbc3ff3406ed5b..953bf914186b6da9514f06639c7c2b73f93ad8cc 100644
+--- a/frontend/Sources/NX2Apple/Gamepad.swift
++++ b/frontend/Sources/NX2Apple/Gamepad.swift
+@@ -8,9 +8,8 @@ import NXCore
+ /// back, X opens the selected game's launch options and Y opens the Manage menu. On an Xbox or PlayStation controller A is the
+ /// bottom button (the cross), on a Nintendo-layout controller it is the one on the right, as its player expects. This is the
+ /// menus only: what a game receives is the Controls page's layout (By label or By position, #70), which this does not change.
+-/// The D-pad or left stick moves (held, it repeats), L and R switch the pages. Input counts only while the launcher is the active app: a game it
+-/// started is in front then, and GameController gives a controller's input to the app in front, so the launcher never
+-/// acts behind a running game.
++/// The D-pad or left stick moves (held, it repeats), L and R switch the pages. A local game takes the foreground.
++/// A direct-stream game has no window, so its session reserves controller input from launcher navigation.
+ final class LauncherGamepad: ObservableObject {
+     enum Action: Equatable { case left, right, up, down, a, b, x, y, l, r, plus, select }
+ 
+@@ -18,6 +17,15 @@ final class LauncherGamepad: ObservableObject {
+     /// `select` is the Select-type button (DualShock Share, DualSense Create, Xbox View, Nintendo Minus): GameController's
+     /// `buttonOptions`. The system does not claim it, so it always reaches the app. The desktop launcher opens console mode with it.
+     private static weak var inputOwner: LauncherGamepad?
++    private static var reservedForDirectStream = false
++
++    @MainActor static func reserveForDirectStream(_ reserved: Bool) {
++        guard reservedForDirectStream != reserved else { return }
++        reservedForDirectStream = reserved
++        inputOwner?.inputGeneration += 1
++        inputOwner?.stopRepeat()
++    }
++
+     private var action: (Action) -> Void = { _ in }
+     var perform: (Action) -> Void {
+         get { action }
+@@ -247,7 +255,7 @@ final class LauncherGamepad: ObservableObject {
+     }
+ 
+     private func read(_ raw: RawPadInput, controller: String, isJoyCon: Bool) {
+-        let eligible = appIsActive() && Self.inputOwner === self
++        let eligible = acceptsInput
+         let generation = inputGeneration
+         let groups = Self.states(controller: controller, input: raw, splitJoyCon: false)
+         if edges.syncSplitMode(baseController: controller, split: false, groups: groups) {
+@@ -259,7 +267,7 @@ final class LauncherGamepad: ObservableObject {
+             for action in pressed {
+                 let subID = group.controller
+                 DispatchQueue.main.async {
+-                    guard eligible, generation == self.inputGeneration, self.appIsActive(), Self.inputOwner === self else { return }
++                    guard eligible, generation == self.inputGeneration, self.acceptsInput else { return }
+                     if let capture = self.capture, capture(subID, action) { return }
+                     self.fire(action)
+                     if [.left, .right, .up, .down].contains(action) { self.startRepeat(action, controller: subID) }
+@@ -269,10 +277,13 @@ final class LauncherGamepad: ObservableObject {
+         }
+     }
+ 
+-    private func fire(_ action: Action) { if appIsActive(), Self.inputOwner === self { perform(action) } }
++    private var acceptsInput: Bool { !Self.reservedForDirectStream && appIsActive() && Self.inputOwner === self }
++
++    private func fire(_ action: Action) { if acceptsInput { perform(action) } }
+ 
+     /// A held direction repeats after 0.4 s, every 0.12 s.
+     private func startRepeat(_ action: Action, controller: String) {
++        guard acceptsInput else { return }
+         stopRepeat()
+         repeating = action
+         repeatingController = controller
+diff --git a/frontend/Sources/NX2Apple/LaunchOptionsView.swift b/frontend/Sources/NX2Apple/LaunchOptionsView.swift
+index 5996b28244de44a4981b46f24ffe5d8c569ed665..4e432bc517d06a0bf18c2208cb370a7774c92281 100644
+--- a/frontend/Sources/NX2Apple/LaunchOptionsView.swift
++++ b/frontend/Sources/NX2Apple/LaunchOptionsView.swift
+@@ -21,12 +21,14 @@ struct LaunchOptionsView: View {
+     @State private var advancedOpen = false
+     @State private var category: LaunchCategory = .game
+     @State private var defaultsSaved = false   // Use for new games ran: the note says so until the sheet closes
++    @State private var prepareDirectOnDone = false
+     @State private var askingTested = false   // Use tested values asks first (#453)
+     /// Build this game…: the launcher closes the sheet and opens the Builds page with this game's form (nil in a test).
+     var onBuild: (LibraryGame) -> Void = { _ in }
+     /// The cheats have a sheet of their own: the launcher closes this one and opens them (nil: the row does nothing).
+     var openCheats: ((UUID) -> Void)? = nil
+     var openAmiibo: ((UUID) -> Void)? = nil
++    var openDirect: ((UUID) -> Void)? = nil
+     var initialCategory: LaunchCategory = .game
+     var initialAdvancedOpen = false
+     var savesDevicectl: DeviceControl? = nil
+@@ -49,6 +51,7 @@ struct LaunchOptionsView: View {
+     /// A saved choice for a row of the list, else the tested default; what only this launcher has comes from the library.
+     private func value(_ s: LaunchSetting, _ game: LibraryGame) -> String {
+         _ = choicesRevision
++        if s.env == "DM_FULLSCREEN", DirectStream.selected(game) { return DirectStream.displayValue }
+         return s.storeBacked ? (store?.current(s) ?? s.def) : game.launchValue(s)
+     }
+     private var modsFolder: URL? { game.map { GameMod.folder(for: $0, library: library.folder) } }
+@@ -267,8 +270,8 @@ struct LaunchOptionsView: View {
+                     .accessibilityLabel(loc.t("launch.useForNewLabel"))
+                     .padTarget("opt.useForNew", scope: "launch") { useForNewGames(game, settings) }
+             }
+-            DSSheetPrimaryButton(loc.t("launch.done")) { dismiss() }
+-                .padTarget("opt.done", scope: "launch", focusColor: DS.Color.accentOn) { dismiss() }
++            DSSheetPrimaryButton(loc.t("launch.done")) { finish() }
++                .padTarget("opt.done", scope: "launch", focusColor: DS.Color.accentOn) { finish() }
+         })
+         .padding(.horizontal, DSSheetInsets.horizontal).padding(.top, DSSheetInsets.buttons).padding(.bottom, DSSheetInsets.vertical)
+     }
+@@ -281,7 +284,8 @@ struct LaunchOptionsView: View {
+             let current = value(s, game)
+             switch s.env {
+             case "DM_LANG": personal.set(current, for: "DM_LANG")
+-            case "DM_FULLSCREEN": personal.set(current == "1" ? "1" : "", for: "DM_FULLSCREEN")
++            case "DM_FULLSCREEN" where current != DirectStream.displayValue:
++                personal.set(current == "1" ? "1" : "", for: "DM_FULLSCREEN")
+             case "DM_RUMBLE": personal.set(current == s.offValue ? "0" : "", for: "DM_RUMBLE")
+             default: break
+             }
+@@ -359,10 +363,20 @@ struct LaunchOptionsView: View {
+     private func note(_ s: LaunchSetting, _ value: String) -> String { s.optionNotes[value] ?? note(s) }
+ 
+     private func set(_ s: LaunchSetting, _ value: String) {
++        if s.env == "DM_FULLSCREEN" {
++            prepareDirectOnDone = value == DirectStream.displayValue
++            library.setDirectDisplay(prepareDirectOnDone, for: gameID)
++            if prepareDirectOnDone { choicesRevision += 1; return }
++        }
+         if s.storeBacked { store?.set(s, value) } else { library.setLaunchOption(s, value, for: gameID) }
+         choicesRevision += 1
+     }
+ 
++    private func finish() {
++        dismiss()
++        if prepareDirectOnDone { openDirect?(gameID) }
++    }
++
+     /// The settings whose value differs from the game profile's tested default, hidden sub-settings included: what Use tested values
+     /// changes (#453). The same test as each row's dot.
+     static func changed(_ settings: [LaunchSetting], value: (LaunchSetting) -> String) -> [LaunchSetting] {
+@@ -374,6 +388,7 @@ struct LaunchOptionsView: View {
+         store?.reset(settings)
+         library.resetLaunchOptions(for: gameID)
+         choicesRevision += 1
++        prepareDirectOnDone = false
+     }
+ 
+     /// Docked unless the console mode chosen is handheld (DM_OPMODE 0), for the render scale's pixels.
+diff --git a/frontend/Sources/NX2Apple/LaunchSetting.swift b/frontend/Sources/NX2Apple/LaunchSetting.swift
+index e7b106d5f583380bbd8bbb851d6333bfc349fbff..1bd3f4ff2fcd9e8a2637dab5b06b5c48ba6c51f8 100644
+--- a/frontend/Sources/NX2Apple/LaunchSetting.swift
++++ b/frontend/Sources/NX2Apple/LaunchSetting.swift
+@@ -101,6 +101,9 @@ struct LaunchSetting: Decodable, Identifiable {
+                                         min: nil, max: nil, step: nil, on: nil, off: nil, unsetValue: "")
+             list.insert(display, at: (list.firstIndex { $0.env == "DM_RENDER_SCALE" }).map { $0 + 1 } ?? 0)
+         }
++        if let index = list.firstIndex(where: { $0.env == "DM_FULLSCREEN" }), list[index].kind == "choice" {
++            list[index].options?.append([DirectStream.displayValue, labels("launch.display.direct")])
++        }
+         if let i = list.firstIndex(where: { $0.env == "DM_LANG" }) {
+             // A game with no language list gets every language and a note from the engine (seedds/nxnative aafe01d, #668): the
+             // RomFS names the ones it really has
+diff --git a/frontend/Sources/NX2Apple/LauncherView+Header.swift b/frontend/Sources/NX2Apple/LauncherView+Header.swift
+index 7575fef303894ea9b520811fcc147c2e2b0cc032..23450142e2408c207cce90a0f529f12aa3f2ae4f 100644
+--- a/frontend/Sources/NX2Apple/LauncherView+Header.swift
++++ b/frontend/Sources/NX2Apple/LauncherView+Header.swift
+@@ -53,6 +53,14 @@ extension LauncherView {
+             HStack(spacing: 8) {
+                 PlayerPicker(players: stores.players, compact: searching)   // whose saves Play uses (PlayerPicker.swift)
+                 searchField
++                if directGame.active != nil && (page != .library || !(heroGame.map(isDirectGameRunning) ?? false)) {
++                    let title = loc.t(directGame.stopping ? "launch.direct.stopping" : "launch.direct.stop")
++                    Button(action: stopDirectGame) { Image(systemName: "stop.fill") }
++                        .buttonStyle(LauncherIconButtonStyle())
++                        .disabled(directGame.stopping)
++                        .help(title)
++                        .accessibilityLabel(title)
++                }
+                 if page == .library && !library.folders.isEmpty {
+                     libraryRefreshButton
+                 }
+diff --git a/frontend/Sources/NX2Apple/LauncherView+HeroAction.swift b/frontend/Sources/NX2Apple/LauncherView+HeroAction.swift
+index 8bf5bbb6c3e11f75bb49ff5d6fcff6c9178c7e5e..a5fbce3456d3b70eaabc65740428d776803fadfc 100644
+--- a/frontend/Sources/NX2Apple/LauncherView+HeroAction.swift
++++ b/frontend/Sources/NX2Apple/LauncherView+HeroAction.swift
+@@ -25,6 +25,23 @@ extension LauncherView {
+         launching && game.primary == .play && (launchingGameID == nil || launchingGameID == game.id)
+     }
+ 
++    func openDirectFromOptions(_ id: UUID) {
++        optionsFor = nil
++        DispatchQueue.main.async {
++            if let game = library.games.first(where: { $0.id == id }), !isDirectGameRunning(game) {
++                primaryAction(game)
++            }
++        }
++    }
++
++    func isDirectGameRunning(_ game: LibraryGame) -> Bool {
++        directGame.active?.matches(game) == true
++    }
++
++    func stopDirectGame() {
++        if !directGame.stop() { launchError = loc.t("launch.direct.stopFailed") }
++    }
++
+     struct HeroPrimaryDescriptor {
+         let title: String
+         let symbol: String
+@@ -90,11 +107,15 @@ extension LauncherView {
+     }
+ 
+     @ViewBuilder func heroPrimary(_ game: LibraryGame) -> some View {
+-        let macStarting = isLaunchingMacGame(game)
+-        let descriptor = heroPrimaryDescriptor(for: game)
++        let directRunning = isDirectGameRunning(game)
++        let macStarting = !directRunning && isLaunchingMacGame(game)
++        let descriptor = directRunning
++            ? HeroPrimaryDescriptor(title: loc.t(directGame.stopping ? "launch.direct.stopping" : "launch.direct.stop"),
++                                    symbol: "stop.fill", enabled: !directGame.stopping)
++            : heroPrimaryDescriptor(for: game)
+         let actionEnabled = descriptor.enabled && artworkEditor == nil
+         let button = Button { primaryAction(game) } label: {
+-            LauncherHeroActionLabel(title: descriptor.title, symbol: descriptor.symbol, loading: macStarting)
++            LauncherHeroActionLabel(title: descriptor.title, symbol: descriptor.symbol, loading: macStarting || (directRunning && directGame.stopping))
+         }
+         .buttonStyle(LauncherActionButtonStyle()).fixedSize(horizontal: false, vertical: true).launcherHover(enabled: actionEnabled)
+         .disabled(!actionEnabled)
+@@ -231,6 +252,10 @@ extension LauncherView {
+     }
+ 
+     func primaryAction(_ game: LibraryGame) {
++        if isDirectGameRunning(game) {
++            stopDirectGame()
++            return
++        }
+         if game.primary == .openOnDevice {
+             openOnDevice(game)
+             return
+@@ -270,6 +295,26 @@ extension LauncherView {
+         }
+     }
+ 
++    private func prepareDirectGame(_ game: LibraryGame, environment: [String: String]) {
++        let generation = launchHintGeneration
++        let app = game.appPath
++        Task { @MainActor in
++            let result = await Task.detached { () -> Result<Void, Error> in
++                do { try await DirectStream.prepare(app: app, environment: environment); return .success(()) }
++                catch { return .failure(error) }
++            }.value
++            guard launchHintGeneration == generation else { return }
++            endGameLaunch()
++            switch result {
++            case .success: directLaunchReady = true
++            case .failure(DirectStream.Failure.unsupported):
++                launchError = loc.t("launch.direct.rebuild")
++            case .failure:
++                launchError = loc.t("launch.direct.unavailable")
++            }
++        }
++    }
++
+     private func macEnvironment(_ game: LibraryGame) -> [String: String] {
+         let currentGame = library.games.first(where: { $0.id == game.id }) ?? game
+         return GameStart.environment(
+@@ -292,6 +337,10 @@ extension LauncherView {
+         let withRecording = environment
+             .merging(FrameTimes.recordingEnvironment(for: currentGame, library: library.folder)) { $1 }
+             .merging(cloudChoice) { $1 }
++        if DirectStream.selected(currentGame) {
++            prepareDirectGame(currentGame, environment: withRecording)
++            return
++        }
+         if !withRecording.isEmpty { configuration.environment = withRecording }
+         let generation = launchHintGeneration
+         MacGameMode.shared.prepareForLaunch(enabled: currentGame.macGameModeDesired, forApp: currentGame.appPath) { error in
+diff --git a/frontend/Sources/NX2Apple/LauncherView.swift b/frontend/Sources/NX2Apple/LauncherView.swift
+index b8755c1be0b75d0ac3326f0d5f5fd2ec81a0d28f..534f24d3e7cd2dcd6d8a47247ea782360c5af01d 100644
+--- a/frontend/Sources/NX2Apple/LauncherView.swift
++++ b/frontend/Sources/NX2Apple/LauncherView.swift
+@@ -43,6 +43,8 @@ struct LauncherView: View {
+     @StateObject var cloudGate = CloudSaveGate()   // the check of the cloud's save before a start (CloudSaveGate.swift, #957)
+     @StateObject var mngMigration: MngSaveMigrationCoordinator
+     @State var launchError: String?
++    @State var directLaunchReady = false
++    @ObservedObject var directGame: DirectGameSession
+     @State var removing: LibraryGame?
+     @State private var selectingGames = false   // the Build selected games sheet (BuildSelectedSheet.swift)
+     @State var batchRefreshOpen = false
+@@ -90,7 +92,7 @@ struct LauncherView: View {
+          manageOpen: Bool = false, padRing: Bool = false, onRunSetup: (() -> Void)? = nil,
+          enterConsole: (() -> Void)? = nil, controllerDriver: AnyConsoleDriver? = nil, controls sharedControls: ControlLayout? = nil, recorder: BuildRecorder? = nil, qaPrompt: Bool = false, qaLaunching: Bool = false, qaSkippedOpen: Bool = false, qaActivityLogOpen: Bool = false,
+          gamepad: LauncherGamepad? = nil, padFocus: PadFocus? = nil, dropdowns: LauncherDropdownState? = nil, artworkOpen: ArtworkSlot? = nil, artworkEditor: ArtworkEditor? = nil, artworkStore: ArtworkStore = .shared, completionDismissal: BuildCompletionDismissal? = nil, allGamesOpen: Bool = false, buildStep: Int = 0,
+-         gallery: LauncherGalleryState = LauncherGalleryState()) {
++         gallery: LauncherGalleryState = LauncherGalleryState(), directGame: DirectGameSession? = nil) {
+         _completionDismissal = StateObject(wrappedValue: completionDismissal ?? BuildCompletionDismissal())
+         _padFocus = StateObject(wrappedValue: padFocus ?? PadFocus())
+         _dropdowns = StateObject(wrappedValue: dropdowns ?? LauncherDropdownState())
+@@ -114,6 +116,7 @@ struct LauncherView: View {
+         if let search { _search = State(initialValue: search); _searching = State(initialValue: true) }   // visual QA: the bar with its field open
+         _toolsAge = StateObject(wrappedValue: ToolsAge(older: olderTools, assessments: toolsAssessments))   // visual QA: games marked without a checkout to compare
+         _gamepad = StateObject(wrappedValue: gamepad ?? LauncherGamepad())   // LauncherPerformanceTests presses its buttons
++        _directGame = ObservedObject(wrappedValue: directGame ?? DirectGameSession())
+         let stores = stores ?? LauncherStores(); self.stores = stores
+         let savedFilter = LibraryFilter.load(stores.defaults)
+         _libraryFilter = State(initialValue: savedFilter == .built ? .owned : savedFilter)
+@@ -232,7 +235,7 @@ struct LauncherView: View {
+     }
+ 
+     private func offerConsolePrompt() {
+-        guard gamepad.connected, enterConsole != nil,
++        guard gamepad.connected, directGame.active == nil, enterConsole != nil,
+               ConsolePrompt.shouldShow(enabled: ConsolePrompt.enabled, shown: ConsolePrompt.shownThisSession,
+                                        surfaceAvailable: libraryInputAvailable && NSApp.modalWindow == nil) else { return }
+         ConsolePrompt.didShow()
+@@ -415,12 +418,12 @@ struct LauncherView: View {
+                 if performStartupChecks && !m.running { library.discoverIfStale() }
+             }
+         }
+-        .alert(loc.t("library.error"), isPresented: Binding(
+-            get: { launchError != nil || library.error != nil },
+-            set: { if !$0 { launchError = nil; library.error = nil } }
++        .alert(loc.t(directLaunchReady ? "launch.direct.ready" : "library.error"), isPresented: Binding(
++            get: { directLaunchReady || launchError != nil || library.error != nil },
++            set: { if !$0 { directLaunchReady = false; launchError = nil; library.error = nil } }
+         )) {
+-            Button(loc.t("library.ok")) { launchError = nil; library.error = nil }
+-        } message: { Text(launchError ?? library.error ?? "") }
++            Button(loc.t("library.ok")) { directLaunchReady = false; launchError = nil; library.error = nil }
++        } message: { Text(directLaunchReady ? loc.t("launch.direct.connect") : launchError ?? library.error ?? "") }
+         .sheet(item: $removing) { game in
+             LauncherConfirmSheet(title: loc.t("library.removeQuestion"), subtitle: game.displayName(loc.lang), note: loc.t("library.removeNote"),
+                 cancelTitle: loc.t("saves.cancel"), confirmTitle: loc.t("library.remove"), destructive: true, scope: "remove",
+@@ -431,7 +434,8 @@ struct LauncherView: View {
+             if let id = optionsFor { LaunchOptionsView(m: m, library: library, gameID: id, globalControls: controls, controllerMappingPresentation: $controllerMappingOpen,
+                               onBuild: { game in DispatchQueue.main.async { configureBuild(game) } },
+                               openCheats: { id in optionsFor = nil; DispatchQueue.main.async { cheatsFor = id } },
+-                              openAmiibo: { id in optionsFor = nil; DispatchQueue.main.async { amiiboFor = id } }).environmentObject(padFocus).environmentObject(stores.saveSettings).environmentObject(stores.players).launcherDropdownHost(dropdowns, pad: padFocus) }
++                              openAmiibo: { id in optionsFor = nil; DispatchQueue.main.async { amiiboFor = id } },
++                              openDirect: openDirectFromOptions).environmentObject(padFocus).environmentObject(stores.saveSettings).environmentObject(stores.players).launcherDropdownHost(dropdowns, pad: padFocus) }
+         }
+         .sheet(isPresented: $controlsOpen) { ControlsView(layout: controls, cancelRequest: controlsCancelRequest).environmentObject(padFocus).launcherDropdownHost() }
+         .sheet(isPresented: Binding(get: { freeSpaceFor != nil }, set: { if !$0 { freeSpaceFor = nil } })) {
+diff --git a/frontend/Sources/NX2Apple/Library.swift b/frontend/Sources/NX2Apple/Library.swift
+index 9f4e3d7d94601703c0bb9f99b7f2f2aa62c8f1d5..8497d4afbde94980db358fbcc22b649094fa4fb9 100644
+--- a/frontend/Sources/NX2Apple/Library.swift
++++ b/frontend/Sources/NX2Apple/Library.swift
+@@ -649,6 +649,12 @@ final class GameLibrary: ObservableObject {
+         }
+     }
+ 
++    func setDirectDisplay(_ enabled: Bool, for id: UUID) {
++        guard var game = games.first(where: { $0.id == id }) else { return }
++        game.launchOptions[DirectStream.preferenceKey] = enabled ? "1" : nil
++        upsert(game)
++    }
++
+     /// A mod switched on or off for one game.
+     func setMod(_ name: String, on: Bool, for id: UUID) {
+         guard var game = games.first(where: { $0.id == id }) else { return }
+diff --git a/frontend/Sources/NX2Apple/NX2AppleApp.swift b/frontend/Sources/NX2Apple/NX2AppleApp.swift
+index 34f8640602c6c49ac7e76c3b39d251ed45513bab..d0cee038e0b93aa8bb780c180f34fe79a5ea4670 100644
+--- a/frontend/Sources/NX2Apple/NX2AppleApp.swift
++++ b/frontend/Sources/NX2Apple/NX2AppleApp.swift
+@@ -1,3 +1,4 @@
++import AppKit
+ import SwiftUI
+ import NXCore
+ import NXLauncher
+@@ -26,6 +27,7 @@ struct NX2AppleApp: App {
+     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
+     @StateObject private var console = ConsoleCoordinator()
+     @StateObject private var session = LauncherSession()
++    @StateObject private var directGame = DirectGameSession(monitor: true)
+ 
+     var body: some Scene {
+         WindowGroup("NX2Apple") {
+@@ -34,7 +36,7 @@ struct NX2AppleApp: App {
+                 OnboardingDemoHost(scenario: scenario)
+             } else if let scenario = ProcessInfo.processInfo.environment["NSPB_CONSOLE_DEMO"].flatMap(MockConsoleDriver.Scenario.init(rawValue:)) {
+                 ConsoleDemoView(scenario: scenario)
+-            } else { RootView(shared: session, console: console) }
++            } else { RootView(shared: session, console: console, directGame: directGame) }
+         }
+             .windowStyle(.hiddenTitleBar)
+             .defaultSize(width: 1280, height: 900)
+@@ -44,6 +46,10 @@ struct NX2AppleApp: App {
+                 CommandGroup(after: .toolbar) {
+                     Button(L10n.string(console.active ? "console.menuLeave" : "console.entry", Lang.initial())) { console.toggle() }
+                         .keyboardShortcut("k", modifiers: [.command, .option]).disabled(!console.available && !console.active)
++                    Button(L10n.string("launch.direct.stop", Lang.initial())) {
++                        if !directGame.stop() { NSSound.beep() }
++                    }
++                    .disabled(directGame.active == nil || directGame.stopping)
+                 }
+             }
+     }
+diff --git a/frontend/Sources/NX2Apple/OnboardingRoot.swift b/frontend/Sources/NX2Apple/OnboardingRoot.swift
+index 3f60c198dcdb359fb79cc134d426652eb965587d..86aade1ab55a7b7b4e10f1f5d9e0b25d39c1a2cb 100644
+--- a/frontend/Sources/NX2Apple/OnboardingRoot.swift
++++ b/frontend/Sources/NX2Apple/OnboardingRoot.swift
+@@ -51,6 +51,7 @@ struct RootView: View {
+     @State private var driver: LiveOnboardingDriver?
+     @StateObject private var gamepad = LauncherGamepad()
+     @ObservedObject var console: ConsoleCoordinator
++    var directGame: DirectGameSession? = nil
+ 
+     var body: some View {
+         Group {
+@@ -70,7 +71,7 @@ struct RootView: View {
+                             .transition(CalmTransition.console)
+                     } else {
+                         LauncherView(stores: stores, library: library, initialPage: reviewQueue ? .builds : .library, initialBuildEditorOpen: reviewQueue, onRunSetup: runSetupAgain, enterConsole: { console.enter() },
+-                                    controllerDriver: AnyConsoleDriver(shared.console), controls: shared.controls, recorder: shared.recorder, completionDismissal: shared.completionDismissal)
++                                    controllerDriver: AnyConsoleDriver(shared.console), controls: shared.controls, recorder: shared.recorder, completionDismissal: shared.completionDismissal, directGame: directGame)
+                             .transition(CalmTransition.desktop)
+                     }
+                 }
+diff --git a/frontend/Sources/NXCore/AppUpdate.swift b/frontend/Sources/NXCore/AppUpdate.swift
+index 4bf86e8f1305a33a1f005e16ec29fe288ec3320c..095901fdb17bf9ad8112d794618b0d931a337066 100644
+--- a/frontend/Sources/NXCore/AppUpdate.swift
++++ b/frontend/Sources/NXCore/AppUpdate.swift
+@@ -156,6 +156,7 @@ package enum AppUpdate {
+         guard isReleaseVersion(appVersion),
+               let data = try? Data(contentsOf: bundle.appendingPathComponent("Contents/Info.plist")),
+               let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
++              info["NX2AppleRPDirectBuild"] as? Bool != true,
+               let id = info["CFBundleIdentifier"] as? String, !id.isEmpty,
+               info["CFBundleShortVersionString"] as? String == appVersion
+         else { return .developer }
+diff --git a/frontend/Sources/NXCore/EngineUpdater.swift b/frontend/Sources/NXCore/EngineUpdater.swift
+index 1a5415e46732dbf2d24bc15d5621dd1474e506f4..399ef612805a41e91c6586b7501adb75efd8b965 100644
+--- a/frontend/Sources/NXCore/EngineUpdater.swift
++++ b/frontend/Sources/NXCore/EngineUpdater.swift
+@@ -107,6 +107,18 @@ package enum EngineBundle {
+               let id = EngineStore.identity(of: dir), EngineStore.isComplete(dir, id: id) else { return nil }
+         return dir
+     }
++
++    /// The direct Mac variant is built from one exact engine release. Other selected engines keep their own build pipeline.
++    package static func directMacBuildTree(for engine: String, resources: URL? = Bundle.main.resourceURL,
++                                           store: EngineStore = EngineStore()) throws -> String {
++        let selected = URL(fileURLWithPath: engine, isDirectory: true)
++        guard let selectedID = EngineStore.identity(of: selected),
++              let variant = resources?.appendingPathComponent("rpduo-engine", isDirectory: true),
++              let base = try? String(contentsOf: variant.appendingPathComponent(".rpduo-base-engine-id"), encoding: .utf8),
++              base.trimmingCharacters(in: .whitespacesAndNewlines) == selectedID,
++              let id = EngineStore.identity(of: variant) else { return engine }
++        return try EngineInstaller.seed(from: variant, engineID: id, store: store).path
++    }
+ }
+ 
+ /// Installing an engine tree into the store. Every tree is unpacked or copied into a hidden folder beside the others
+diff --git a/frontend/Sources/NXModel/BuildStore+Run.swift b/frontend/Sources/NXModel/BuildStore+Run.swift
+index a310a0b7e40c4da52e223b9e8fa0880fe83d0b31..4fbd4bb7f04c29c0b5c8347d0bded72fcae0ee27 100644
+--- a/frontend/Sources/NXModel/BuildStore+Run.swift
++++ b/frontend/Sources/NXModel/BuildStore+Run.swift
+@@ -148,7 +148,14 @@ extension BuildStore {
+             return
+         }
+         let isVariant = isNxnativeVariantSelected
+-        let engineRoot = activeNxnativeEngineRoot()
++        let selectedEngineRoot = activeNxnativeEngineRoot()
++        let engineRoot: String
++        if !isVariant && target == BuildTarget.mac {
++            do { engineRoot = try EngineBundle.directMacBuildTree(for: selectedEngineRoot) }
++            catch { fail(t("launch.direct.engineUnavailable")); return }
++        } else {
++            engineRoot = selectedEngineRoot
++        }
+         let capabilityDir = isVariant ? engineRoot : repo.path
+         if isVariant {
+             if let problem = validateNxnativeVariantBeforeBuild(engineRoot: engineRoot) {
+diff --git a/frontend/Tests/NX2AppleTests/DirectStreamTests.swift b/frontend/Tests/NX2AppleTests/DirectStreamTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..504d0de442ad8ef1e1ad03c4341ae9784ef3c1e5
+--- /dev/null
++++ b/frontend/Tests/NX2AppleTests/DirectStreamTests.swift
+@@ -0,0 +1,77 @@
++import Darwin
++import Foundation
++import XCTest
++@testable import NX2Apple
++
++final class DirectStreamTests: XCTestCase {
++    func testDirectGameProcessBelongsToItsParentAndCanBeStopped() throws {
++        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        defer { try? FileManager.default.removeItem(at: root) }
++        let app = root.appendingPathComponent("Game.app")
++        let contents = app.appendingPathComponent("Contents")
++        let bin = contents.appendingPathComponent("MacOS")
++        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
++        let executable = bin.appendingPathComponent("nxnative")
++        let info = ["CFBundleExecutable": "nxnative", "CFBundleIdentifier": "test.nxnative.direct", "DMTitleID": "0100000000000000"]
++        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
++            .write(to: contents.appendingPathComponent("Info.plist"))
++        let source = root.appendingPathComponent("fixture.c")
++        try """
++        #include <signal.h>
++        #include <unistd.h>
++        static void finish(int signal) { _exit(signal == SIGTERM ? 0 : 1); }
++        int main(void) {
++            signal(SIGTERM, finish);
++            write(STDOUT_FILENO, "ready", 5);
++            for (;;) pause();
++        }
++        """.write(to: source, atomically: true, encoding: .utf8)
++        let compile = Process()
++        compile.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
++        compile.arguments = [source.path, "-o", executable.path]
++        try compile.run()
++        compile.waitUntilExit()
++        XCTAssertEqual(compile.terminationStatus, 0)
++
++        let process = Process()
++        process.executableURL = executable
++        let ready = Pipe()
++        process.standardOutput = ready
++        try process.run()
++        defer { if process.isRunning { process.terminate() } }
++        XCTAssertEqual(try ready.fileHandleForReading.read(upToCount: 5), Data("ready".utf8))
++
++        XCTAssertNil(DirectGameProcess.find(parent: process.processIdentifier))
++        let game = try XCTUnwrap(DirectGameProcess.find(parent: getpid()))
++        XCTAssertEqual(game.appPath, DirectGameProcess.canonicalPath(app.path))
++        XCTAssertTrue(game.stop())
++        process.waitUntilExit()
++        XCTAssertEqual(process.terminationReason, .exit)
++        XCTAssertEqual(process.terminationStatus, 0)
++        XCTAssertNil(DirectGameProcess.find(parent: getpid()))
++        XCTAssertTrue(game.stop())
++    }
++
++    func testHostCapabilitiesAndReplacingSelection() throws {
++        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        defer { try? FileManager.default.removeItem(at: root) }
++        let app = root.appendingPathComponent("Game.app")
++        let bin = app.appendingPathComponent("Contents/MacOS")
++        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
++        let host = bin.appendingPathComponent("dmhost")
++        try Data("DM_STREAM_RELAY\0".utf8).write(to: host)
++        XCTAssertFalse(DirectStream.hostSupportsDirect(app))
++        try Data("DM_STREAM_RELAY\0DM_STREAM_AUDIO_SOCKET\0".utf8).write(to: host)
++        XCTAssertTrue(DirectStream.hostSupportsDirect(app))
++
++        let first = DirectStream.Request(appPath: app.path, environment: ["DM_LANG": "zh-Hans"])
++        let second = DirectStream.Request(appPath: app.path, environment: ["DM_LANG": "en"])
++        try DirectStream.write(first, in: root)
++        try DirectStream.write(second, in: root)
++        let file = root.appendingPathComponent("selected-game.json")
++        let selected = try JSONDecoder().decode(DirectStream.Request.self, from: Data(contentsOf: file))
++        XCTAssertEqual(selected.version, 1)
++        XCTAssertEqual(selected.environment, second.environment)
++        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, 0o600)
++    }
++}
+diff --git a/frontend/Tests/NX2AppleTests/SteamLinkGamepadTests.swift b/frontend/Tests/NX2AppleTests/SteamLinkGamepadTests.swift
+index 3de1280b2674923927c929e9bdca02e90092f68d..37506ce40a1ac76cb1b6986d3ec04792f6f2c403 100644
+--- a/frontend/Tests/NX2AppleTests/SteamLinkGamepadTests.swift
++++ b/frontend/Tests/NX2AppleTests/SteamLinkGamepadTests.swift
+@@ -97,6 +97,33 @@ import GameController
+         XCTAssertEqual(actions, 2)
+     }
+ 
++    func testDirectStreamReservesControllerPressesAndStopsRepeats() async {
++        let source = SteamLinkGamepads(observeSystem: false)
++        let pad = LauncherGamepad(steam: source, observeSystem: false, appIsActive: { true })
++        var actions: [LauncherGamepad.Action] = [], captured: [LauncherGamepad.Action] = []
++        pad.perform = { actions.append($0) }
++        pad.capture = { _, action in captured.append(action); return false }
++        defer { LauncherGamepad.reserveForDirectStream(false); pad.deactivate() }
++
++        send(button(15), id: "held-right", source: source)
++        await drain()
++        send(button(1), id: "pending-confirm", source: source)
++        LauncherGamepad.reserveForDirectStream(true)
++        send(button(9), id: "held-menu", source: source)
++        await drain()
++        LauncherGamepad.reserveForDirectStream(false)
++
++        send(button(9), id: "held-menu", source: source)
++        try? await Task.sleep(nanoseconds: 600_000_000)
++        XCTAssertEqual(actions, [.right], "queued presses and repeats must not survive the game session")
++        XCTAssertEqual(captured, [.right], "the launcher controller editor must not see game presses")
++
++        send(SteamVirtualGamepad(), id: "held-menu", source: source)
++        send(button(9), id: "held-menu", source: source)
++        await drain()
++        XCTAssertEqual(actions, [.right, .plus], "a fresh press can navigate after the game ends")
++    }
++
+     func testDesktopConsoleDesktopRoutesToOneView() async {
+         let source = SteamLinkGamepads(observeSystem: false)
+         let desktop = LauncherGamepad(steam: source, observeSystem: false, appIsActive: { true })
+diff --git a/frontend/l10n/de.json b/frontend/l10n/de.json
+index efe8e1e41b6578513c80c70e348cf83dc0cacb07..a489447887ad6b2772f319f9273d28d41af778d9 100644
+--- a/frontend/l10n/de.json
++++ b/frontend/l10n/de.json
+@@ -2113,7 +2113,16 @@
+   "launch.changedDot": "Vom getesteten Wert geändert",
+   "launch.cheatsIOSNote": "Speicher-Cheats laufen direkt auf iOS, und Code-Cheats lassen sich mit einer schnellen Aktualisierung einbauen.",
+   "launch.cheatsNote": "Aktiviere Cheats aus den Dateien, die du für dieses Spiel hinzugefügt hast.",
++  "launch.direct.connect": "Öffne in Artemis „RP Duo 游戏直传“ und wähle „画面直传“. Beende ein laufendes Spiel auf diesem Host, bevor du ein anderes startest.",
++  "launch.direct.engineUnavailable": "NX2Apple konnte die RP Duo Engine für diese Mac-Version nicht vorbereiten.",
++  "launch.direct.ready": "Der Direktstream für RP Duo ist bereit",
++  "launch.direct.rebuild": "Erstelle das Spiel mit einem Mac-Host neu, der den Direktstream für RP Duo unterstützt, und versuche es erneut.",
++  "launch.direct.stop": "Spiel beenden",
++  "launch.direct.stopFailed": "NX2Apple konnte das gestreamte Spiel nicht beenden. Versuche, die Anwendung in Artemis zu beenden.",
++  "launch.direct.stopping": "Spiel wird beendet…",
++  "launch.direct.unavailable": "Der Host für den Direktstream konnte nicht starten. Prüfe die lokale Installation und versuche es erneut.",
+   "launch.display": "Anzeigemodus",
++  "launch.display.direct": "Direktstream (RP Duo)",
+   "launch.display.fullscreen": "Vollbild",
+   "launch.display.window": "Fenster",
+   "launch.done": "Fertig",
+diff --git a/frontend/l10n/en.json b/frontend/l10n/en.json
+index 4509efe1738cfc1a550fdc3532e1964de3ba438d..af74ceb9c40c8588503bb617f6b0e043eef60bff 100644
+--- a/frontend/l10n/en.json
++++ b/frontend/l10n/en.json
+@@ -2111,7 +2111,16 @@
+   "launch.changedDot": "Changed from the tested value",
+   "launch.cheatsIOSNote": "Memory cheats work directly on iOS, and code cheats can be baked with one fast refresh.",
+   "launch.cheatsNote": "Turn on cheats from the files you added for this game.",
++  "launch.direct.connect": "In Artemis, open RP Duo 游戏直传 and select 画面直传. End any previous game on that host before opening another.",
++  "launch.direct.engineUnavailable": "NX2Apple could not prepare the RP Duo engine for this Mac build.",
++  "launch.direct.ready": "RP Duo Direct is ready",
++  "launch.direct.rebuild": "Rebuild this game with a Mac host that supports RP Duo Direct, then try again.",
++  "launch.direct.stop": "Stop game",
++  "launch.direct.stopFailed": "NX2Apple could not stop the streaming game. Try ending the application in Artemis.",
++  "launch.direct.stopping": "Stopping game…",
++  "launch.direct.unavailable": "The RP Duo Direct host could not start. Check its local installation and try again.",
+   "launch.display": "Display mode",
++  "launch.display.direct": "RP Duo Direct",
+   "launch.display.fullscreen": "Fullscreen",
+   "launch.display.window": "Window",
+   "launch.done": "Done",
+diff --git a/frontend/l10n/zh.json b/frontend/l10n/zh.json
+index efa224edecb0f324197d937eac6c249b21cad58e..fb53cb3cb4b23d41b3f3b32b57b31cab532a1bab 100644
+--- a/frontend/l10n/zh.json
++++ b/frontend/l10n/zh.json
+@@ -2112,7 +2112,16 @@
+   "launch.changedDot": "已偏离测试值",
+   "launch.cheatsIOSNote": "数值金手指在 iOS 上可直接开启，指令金手指快刷写入一次后也可在手机随时开关。",
+   "launch.cheatsNote": "使用你为这款游戏添加的文件来开启金手指。",
++  "launch.direct.connect": "在 Artemis 里打开「RP Duo 游戏直传」，选择「画面直传」。切换游戏时，先结束掌机上正在运行的直传游戏。",
++  "launch.direct.engineUnavailable": "NX2Apple 未能准备这次 Mac 构建所需的 RP Duo 引擎。",
++  "launch.direct.ready": "RP Duo 直传已就绪",
++  "launch.direct.rebuild": "请用支持 RP Duo 直传的宿主重新构建这款游戏，再试一次。",
++  "launch.direct.stop": "停止游戏",
++  "launch.direct.stopFailed": "NX2Apple 未能停止直传游戏。可以在 Artemis 中结束当前应用。",
++  "launch.direct.stopping": "正在停止游戏…",
++  "launch.direct.unavailable": "RP Duo 直传主机未能启动。请检查本机安装后重试。",
+   "launch.display": "显示模式",
++  "launch.display.direct": "画面直传（RP Duo）",
+   "launch.display.fullscreen": "全屏",
+   "launch.display.window": "窗口",
+   "launch.done": "完成",
+diff --git a/tools/try-local b/tools/try-local
+index ffc0726c7ab409749eaf71ee476f24b1c1610715..85c93a167798b592f5cc2328da47f270cc1b4bdb 100755
+--- a/tools/try-local
++++ b/tools/try-local
+@@ -139,6 +139,7 @@ ditto "$tools_cache/res/python" "$app/Contents/Resources/python"
+ python3 frontend/tools/nxbuild.py fetch "$app/Contents/Resources" "$work/nxbuild"   # nxkit (Beta), nxb and nxkit-host of the pinned release (#1460)
+ ditto "$work/engine-tree" "$app/Contents/Resources/engine"
+ frontend/tools/sign_engine_tree.sh "$app/Contents/Resources/engine" "$work/engine-tree"
++bash integrations/rp-duo-streaming/bundle-mac-engine.sh "$work/engine-tree" "$app/Contents/Resources"
+ rsync -a --exclude .build --exclude .swiftpm frontend-ios/ "$app/Contents/Resources/frontend-ios/"
+ rsync -a frontend/l10n/ "$app/Contents/Resources/l10n/"
+ cat > "$app/Contents/Info.plist" <<PLIST

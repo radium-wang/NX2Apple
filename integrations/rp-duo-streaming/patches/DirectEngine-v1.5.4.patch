@@ -1,0 +1,1132 @@
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -22,6 +22,9 @@
+ #include <IOKit/IOKitLib.h>   // the GPU's core count (nvn_geometry.inc mesh_scratch)
+ #include <notify.h>
+ #include <libkern/OSThermalNotification.h>   // the thermal pressure level (the GPU clock keeper's gk_pressure)
++#import <CoreVideo/CoreVideo.h>
++#import <IOSurface/IOSurface.h>
++#include <xpc/xpc.h>
+ #endif
+ #include <os/os_sync_wait_on_address.h>   // the uniform copy hand-off (nvn_rec.h ubc_wait)
+ #include <malloc/malloc.h>
+@@ -25096,7 +25099,7 @@
+ }
+ // The memory a draw reads besides textures; 0 when it cannot be listed or the draw may write memory
+ static int csh_draw_reads(NvProg *pr, const p_draw *dw, const p_draw_idx *di, csh_rng *r, int *n) {
+-    if (!pr || pr->sh[2] || pr->sh[3] || pr->sh[4] || S.rast_discard || (dw && dw->mdi_cnt) || (di && (di->mdi_cnt || di->ind))) return 0;
++    if (!pr || pr->sh[2] || pr->sh[3] || pr->sh[4] || S.tf_on || S.rast_discard || (dw && dw->mdi_cnt) || (di && (di->mdi_cnt || di->ind))) return 0;
+     for (int k = 0; k < 16; k++) if (S.vbuf[k].size && !csh_add(r, n, S.vbuf[k].address, S.vbuf[k].size)) return 0;   // an empty stream reads no guest memory
+     if (di && !csh_add(r, n, di->ibuf, (uint64_t)(di->count > 0 ? di->count : 0) * 4 + 16)) return 0;
+     if (!csh_add(r, n, dw ? dw->ind : di ? di->ind : 0, 32)) return 0;
+@@ -25111,9 +25114,29 @@
+                     // buffers. Include storage even when reflection calls it TEX.
+                     if (!t.serial || !csh_add(r, n, (uint64_t)t.mem, t.L.size)) return 0;
+                     break; }
+-                case NVN_RB_TEXU: case NVN_RB_TEXD: case NVN_RB_TEXA: return 0;
++                case NVN_RB_TEXU: case NVN_RB_TEXD: case NVN_RB_TEXA: case NVN_RB_IMGU: case NVN_RB_TBUFU: case NVN_RB_GMEML: return 0;
+                 case NVN_RB_SBUFP: case NVN_RB_SBUFU: case NVN_RB_SBUFQ: case NVN_RB_IMG: case NVN_RB_IMGP: case NVN_RB_TBUF: case NVN_RB_GMEM: return 0;   // may write memory, or reads memory not listed here
+                 default: break; } } }
++    return 1;
++}
++// A read-only global binding dereferences pool buffers. These ordinary GPU-only
++// tiled targets use private Metal images, never views of those pool buffers.
++// The draw scan must still rule out writes to buffers, and the dispatch's
++// explicit textures and storage ranges must pass their normal conflict tests.
++static int csh_private_targets(void) {
++    static int mode = -1;
++    if (mode < 0) mode = sw_mode("DM_NVN_CS_HOIST_RO", 0);
++    if (!sw_on(mode) || S.tf_on || !R.has_rt || R.rt.n > 8 || (!R.rt.n && !R.rt.depth)) return 0;
++    for (int k = 0; k < 9; k++) {
++        const tex_t *t = k == 8 ? R.rt.depth : k < R.rt.n ? R.rt.color[k] : NULL;
++        if (!t) continue;
++        uint64_t a = (uint64_t)t->mem;
++        if (!image_shape(t) || !t->pool->mem || !a || !t->L.size || t->L.size > UINT64_MAX - a ||
++            !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
++            nvn_sparse_pool(t->pool) || nvn_sparse_read_alias(a, a + t->L.size)) {
++            return 0;
++        }
++    }
+     return 1;
+ }
+ // A dispatch at its place in the stream (S as it is there): its storage buffers (counted as written), and whether it samples a colour attachment of the pass (1), only the depth (2)
+@@ -25123,7 +25146,8 @@
+         switch (b->kind) {
+             case NVN_RB_SBUFP: if (b->reg >= 16 || csh_attachment_hit(S.ssbo[5][b->reg].addr, S.ssbo[5][b->reg].size) || !csh_add(w, nw, S.ssbo[5][b->reg].addr, S.ssbo[5][b->reg].size)) return 0; break;
+             case NVN_RB_CBUF: case NVN_RB_UBOP: if (b->reg >= 16 || csh_attachment_hit(S.ubo[5][b->reg].addr, S.ubo[5][b->reg].size)) return 0; break;
+-            case NVN_RB_SBUFU: case NVN_RB_SBUFQ: case NVN_RB_IMG: case NVN_RB_IMGP: case NVN_RB_TEXU: case NVN_RB_TEXD: case NVN_RB_TEXA: case NVN_RB_GMEM: return 0;
++            case NVN_RB_SBUFU: case NVN_RB_SBUFQ: case NVN_RB_IMG: case NVN_RB_IMGP: case NVN_RB_TEXU: case NVN_RB_TEXD: case NVN_RB_TEXA: case NVN_RB_IMGU: case NVN_RB_TBUFU: case NVN_RB_GMEML: return 0;
++            case NVN_RB_GMEM: if (b->rw || !csh_private_targets()) return 0; break;
+             case NVN_RB_TEX: case NVN_RB_TBUF: { uint64_t h = bound_tex(5, b->reg); int tid = bound_tex_id(h); if (tid < 0) break;
+                 os_unfair_lock_lock(&g_rmu); tex_t t = tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t : (tex_t){0}; os_unfair_lock_unlock(&g_rmu);
+                 if (!t.serial) return 0;
+@@ -30464,23 +30488,47 @@
+     m4_end(en);
+     return up ? PRESENT_METALFX : PRESENT_STANDARD;
+ }
++// Each relay slot owns its commands until GPU completion and acknowledgement.
++// Screenshots continue to own private commands.
++typedef struct {
++    fx_state fx;
++    id<MTL4CommandAllocator> allocator;
++    id<MTL4CommandBuffer> commands;
++    id<MTLBuffer> uniforms;
++} relay_present_state;
+ // The present's picture drawn into an offscreen texture (out: private, render target) the way present_now draws it into the drawable, MetalFX optional (use_fx), on the Metal 4 queue;
+ // returns whether it was submitted. Completion reports the encoding kind, or PRESENT_FAILED on a GPU error. Resources remain resident and retained until GPU completion.
+-static int present_offscreen_m4_ex(id<MTLTexture> src, const int crop[4], id<MTLTexture> out, int use_fx, void (^done)(int)) {
+-    id<MTL4CommandAllocator> al = [g_dev newCommandAllocator]; id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer];
+-    id<MTLBuffer> uvb = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UNIFORMS options:MTLResourceStorageModeShared];
+-    if (!al || !cb || !uvb) { MLOG("[RED] offscreen present: no command allocator or buffer"); return 0; }
++static int present_offscreen_m4_cached(id<MTLTexture> src, const int crop[4], id<MTLTexture> out, int use_fx, relay_present_state *cache, void (^done)(int)) {
++    id<MTL4CommandAllocator> al = cache ? cache->allocator : nil;
++    id<MTL4CommandBuffer> cb = cache ? cache->commands : nil;
++    id<MTLBuffer> uvb = cache ? cache->uniforms : nil;
++    if (al) {
++        [al reset];  // the previous GPU completion precedes the producer's next acquire
++    } else {
++        al = [g_dev newCommandAllocator];
++        cb = [g_dev newCommandBuffer];
++        uvb = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UNIFORMS options:MTLResourceStorageModeShared];
++        if (!al || !cb || !uvb) { MLOG("[RED] offscreen present: no command allocator or buffer"); return 0; }
++        if (cache) {
++            cache->allocator = al;
++            cache->commands = cb;
++            cache->uniforms = uvb;
++        }
++        res_add(uvb);
++    }
+     id<MTLTexture> raw = present_raw_src(src);
+-    fx_state fx = {0};
+-    res_add(out); res_add(uvb); res_commit();
++    fx_state temporary_fx = {0};
++    fx_state *fx = cache ? &cache->fx : &temporary_fx;
++    if (!cache) res_add(out);  // cached destinations are resident for the lifetime of their slot
++    res_commit();
+     [cb beginCommandBufferWithAllocator:al];
+-    int kind = present_encode_m4(cb, raw, out, crop, uvb, use_fx ? &fx : NULL);
++    int kind = present_encode_m4(cb, raw, out, crop, uvb, use_fx ? fx : NULL);
+     cb_end(cb, nil);
+-    if (!kind) { res_remove(out); res_remove(uvb); res_remove(fx.in); res_remove(fx.out); return 0; }
++    if (!kind) { if (!cache) { res_remove(out); res_remove(uvb); res_remove(temporary_fx.in); res_remove(temporary_fx.out); } return 0; }
+     MTL4CommitOptions *options = [MTL4CommitOptions new];
+     [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+-        (void)al; (void)cb; (void)raw; (void)fx.sc;   // keep the Metal 4 commands, source view and scaler alive too
+-        res_remove(out); res_remove(uvb); res_remove(fx.in); res_remove(fx.out);
++        (void)al; (void)cb; (void)raw; (void)temporary_fx.sc;   // keep the Metal 4 commands, source view and scaler alive too
++        if (!cache) { res_remove(out); res_remove(uvb); res_remove(temporary_fx.in); res_remove(temporary_fx.out); }
+         if (f.error) { MLOG("[RED] offscreen present: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "offscreen present"); }
+         done(f.error ? PRESENT_FAILED : kind);
+     }];
+@@ -30489,9 +30537,168 @@
+     pthread_mutex_unlock(&g_res_commit_mu);
+     return 1;
+ }
++static int present_offscreen_m4_ex(id<MTLTexture> src, const int crop[4], id<MTLTexture> out, int use_fx, void (^done)(int)) {
++    return present_offscreen_m4_cached(src, crop, out, use_fx, NULL, done);
++}
+ static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTexture> out, void (^done)(int)) {
+     return present_offscreen_m4_ex(src, crop, out, 1, done);
+ }
++#if TARGET_OS_OSX
++enum { RELAY_WIDTH = 1920, RELAY_HEIGHT = 1080, RELAY_POOL_LIMIT = 3 };
++static CVPixelBufferPoolRef g_relay_pool;
++static NSDictionary *g_relay_pool_limits;
++static xpc_connection_t g_relay_connection;
++static dispatch_queue_t g_relay_queue;
++static const char *g_relay_service;
++typedef struct {
++    _Atomic bool busy;
++    id<MTLTexture> target;
++    relay_present_state present;
++} relay_slot;
++static relay_slot g_relay_slots[RELAY_POOL_LIMIT];
++static _Atomic bool g_relay_encoding;
++static uint64_t g_relay_sequence, g_relay_backpressure;
++static unsigned g_relay_limit = 1;
++
++static void relay_read_options(void) {
++    const char *service = getenv("DM_STREAM_RELAY");
++    if (service && *service) g_relay_service = service;
++    const char *slots = getenv("DM_STREAM_RELAY_SLOTS");
++    if (slots && !strcmp(slots, "2")) g_relay_limit = 2;
++}
++
++static bool relay_enabled(void) {
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    pthread_once(&once, relay_read_options);
++    return g_relay_service != NULL;
++}
++
++static void relay_start(void) {
++    NSDictionary *attributes = @{
++        (id)kCVPixelBufferWidthKey: @(RELAY_WIDTH),
++        (id)kCVPixelBufferHeightKey: @(RELAY_HEIGHT),
++        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
++        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
++        (id)kCVPixelBufferMetalCompatibilityKey: @YES,
++    };
++    CVReturn status = CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL,
++        (__bridge CFDictionaryRef)attributes, &g_relay_pool);
++    if (status != kCVReturnSuccess) {
++        MLOG("stream relay: could not create pixel buffer pool (%d)", status);
++        return;
++    }
++    g_relay_pool_limits = @{ (id)kCVPixelBufferPoolAllocationThresholdKey: @(RELAY_POOL_LIMIT) };
++    g_relay_queue = dispatch_queue_create("org.nx2apple.stream-relay", DISPATCH_QUEUE_SERIAL);
++    g_relay_connection = xpc_connection_create_mach_service(g_relay_service, g_relay_queue, 0);
++    if (!g_relay_connection) {
++        MLOG("stream relay: could not create connection to %s", g_relay_service);
++        return;
++    }
++    xpc_connection_set_event_handler(g_relay_connection, ^(xpc_object_t event) {
++        if (event == XPC_ERROR_CONNECTION_INVALID) MLOG("stream relay: connection invalid (%s)", g_relay_service);
++    });
++    xpc_connection_resume(g_relay_connection);
++    MLOG("stream relay: sending %dx%d BGRA frames to %s (in-flight limit %u)", RELAY_WIDTH, RELAY_HEIGHT, g_relay_service, g_relay_limit);
++}
++
++static void relay_release_frame(relay_slot *slot, CVPixelBufferRef buffer) {
++    // No CPU/GPU access to this slot follows the release. The pool cannot
++    // issue this pixel buffer again until the last CVPixelBufferRelease.
++    atomic_store(&slot->busy, false);
++    CVPixelBufferRelease(buffer);
++}
++
++// Cache views by surface identity, leaving ownership and use counts to CoreVideo.
++// The producer is serialized. A slot with a pending GPU command or XPC reply
++// cannot be picked for replacement, even if the CV pool rotates its surfaces.
++static relay_slot *relay_target(IOSurfaceRef surface) {
++    if (!surface) return NULL;
++    relay_slot *free_slot = NULL;
++    for (unsigned i = 0; i < RELAY_POOL_LIMIT; i++) {
++        relay_slot *slot = &g_relay_slots[i];
++        if (atomic_load(&slot->busy)) continue;
++        if (slot->target && slot->target.iosurface == surface) return slot;
++        if (!free_slot || !slot->target) free_slot = slot;
++    }
++    if (!free_slot) return NULL;
++    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++        width:RELAY_WIDTH height:RELAY_HEIGHT mipmapped:NO];
++    desc.storageMode = MTLStorageModeShared;
++    desc.usage = MTLTextureUsageRenderTarget;
++    id<MTLTexture> dst = [g_dev newTextureWithDescriptor:desc iosurface:surface plane:0];
++    if (!dst) return NULL;
++    if (free_slot->target) res_remove(free_slot->target);
++    free_slot->target = dst;
++    res_add(dst);
++    return free_slot;
++}
++
++static void relay_submit(id<MTLTexture> src, const int crop[4]) {
++    unsigned busy = 0;
++    for (unsigned i = 0; i < RELAY_POOL_LIMIT; i++) busy += atomic_load(&g_relay_slots[i].busy);
++    if (busy >= g_relay_limit) { g_relay_backpressure++; return; }
++    CVPixelBufferRef buffer = NULL;
++    CVReturn status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault,
++        g_relay_pool, (__bridge CFDictionaryRef)g_relay_pool_limits, &buffer);
++    if (status != kCVReturnSuccess) {
++        if (status != kCVReturnWouldExceedAllocationThreshold)
++            MLOG("stream relay: could not allocate pixel buffer (%d)", status);
++        if (buffer) CVPixelBufferRelease(buffer);
++        g_relay_backpressure++;
++        return;
++    }
++    IOSurfaceRef surface = CVPixelBufferGetIOSurface(buffer);
++    relay_slot *slot = relay_target(surface);
++    if (!slot) {
++        MLOG("[RED] stream relay: could not create Metal texture from IOSurface");
++        CVPixelBufferRelease(buffer);
++        return;
++    }
++    atomic_store(&slot->busy, true);
++    uint64_t seq = ++g_relay_sequence;
++    if (!(seq % 1200)) MLOG("stream relay: %llu submissions, %llu skipped (pool or outstanding frames)",
++                            (unsigned long long)seq, (unsigned long long)g_relay_backpressure);
++    if (!present_offscreen_m4_cached(src, crop, slot->target, 1, &slot->present, ^(int kind) {
++        if (kind == PRESENT_FAILED) {
++            relay_release_frame(slot, buffer);
++            return;
++        }
++        uint64_t ready_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        // Feedback handlers may run on different threads. Never send a late
++        // completion after a newer picture or deliver a regressing timestamp.
++        dispatch_async(g_relay_queue, ^{
++            static uint64_t last, last_ns;
++            if (seq <= last || ready_ns <= last_ns) { relay_release_frame(slot, buffer); return; }
++            last = seq; last_ns = ready_ns;
++            xpc_object_t description = IOSurfaceCreateXPCObject(surface);
++            if (!description) {
++                relay_release_frame(slot, buffer);
++                return;
++            }
++            xpc_object_t message = xpc_dictionary_create(NULL, NULL, 0);
++            xpc_dictionary_set_string(message, "op", "frame");
++            xpc_dictionary_set_value(message, "surface", description);
++            xpc_dictionary_set_uint64(message, "seq", seq);
++            xpc_dictionary_set_uint64(message, "ts_ns", ready_ns);
++            // The receiver replies after its last read. Until then the pool must not reuse the bytes.
++            IOSurfaceIncrementUseCount(surface);
++            xpc_connection_send_message_with_reply(g_relay_connection, message, g_relay_queue, ^(xpc_object_t reply) {
++                (void)reply;
++                IOSurfaceDecrementUseCount(surface);
++                relay_release_frame(slot, buffer);
++            });
++        });
++    })) relay_release_frame(slot, buffer);
++}
++
++static void relay_present(id<MTLTexture> src, const int crop[4]) {
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    pthread_once(&once, relay_start);
++    if (!g_relay_connection || atomic_exchange(&g_relay_encoding, true)) return;
++    relay_submit(src, crop);
++    atomic_store(&g_relay_encoding, false);
++}
++#endif
+ // Diagnostic readback and tests wait for the same asynchronous capture used by whole-window screenshots. A timeout leaves cleanup with the GPU completion handler.
+ static int present_offscreen_wait(id<MTLTexture> src, const int crop[4], id<MTLTexture> out) {
+     dispatch_semaphore_t sem = dispatch_semaphore_create(0); __block int kind = PRESENT_FAILED;
+@@ -30675,6 +30882,12 @@
+     pthread_mutex_unlock(&g_shotq_mu);
+ 
+     if (atomic_load(&g_gpu_lost) || atomic_load(&g_present_suspended)) return 0;
++#if TARGET_OS_OSX
++    if (relay_enabled()) {
++        relay_present(src, crop);
++        return 0;   // The relay copy has been submitted or dropped; the present queue can release this frame.
++    }
++#endif
+     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
+     if (!layer) return 0;
+ #if TARGET_OS_OSX
+@@ -31241,6 +31454,9 @@
+     return NULL;
+ }
+ static void link_sync(void) {   // Called every frame by the game's present thread: aligns the display link object's state to g_dm_present_link and the power-saving mode (can change at run time)
++#if TARGET_OS_OSX
++    if (relay_enabled()) return;   // The relay consumes the game's present queue independently of any display.
++#endif
+     pthread_mutex_lock(&g_pq_mu);
+     int want = g_dm_present_link;
+     if (want < 0 || want > 2) { g_dm_present_link = g_link_applied == 3 ? 1 : g_link_applied; pthread_mutex_unlock(&g_pq_mu); return; }
+--- a/dm/gfx/tests/t_perf_order.m
++++ b/dm/gfx/tests/t_perf_order.m
+@@ -86,7 +86,7 @@
+     if(layer>=0) { r.has_cview[0]=1; r.cview[0]=(view_t){.set_layers=1,.min_layer=layer,.nlayers=1}; }
+     emit(c,OP_SET_RT,&r,sizeof r);
+ }
+-static void bind(chain *c, const prog_t *p, int stages) {
++static void bind_program_op(chain *c, const prog_t *p, int stages) {
+     p_bind_program b={p,stages}; emit(c,OP_BIND_PROGRAM,&b,sizeof b);
+ }
+ static void triangle(chain *c) {
+@@ -111,7 +111,7 @@
+ static void slices(id<MTLLibrary> lib) {
+     tex_t t=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
+     prog_t pg={0}; NvProg *p=make_program(lib,&pg,"red");
+-    chain c={0}; bind(&c,&pg,3);
++    chain c={0}; bind_program_op(&c,&pg,3);
+     // Between some layers the compact uniform and vertex buffer binds the recorder writes (OP_BIND_UBO_SMALL, OP_BIND_VBUF1; Mario Kart World binds them between its per-layer
+     // draws): plain state, which must not end the look-ahead (sm_scan) any more than OP_BIND_UBO or OP_BIND_VBUF do
+     for(int sl=0;sl<6;sl++) { rt(&c,&t,sl,NULL); triangle(&c);
+@@ -191,7 +191,7 @@
+     prog_t pg={0}; NvProg *p=make_program(lib,&pg,"two"); p->sh[1]->rf.color_mask=3;
+     // Two 2D-array targets across six layers.
+     tex_t a=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6), b=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
+-    chain c={0}; bind(&c,&pg,3);
++    chain c={0}; bind_program_op(&c,&pg,3);
+     for(int sl=0;sl<6;sl++) {
+         p_set_rt r={.n=2}; r.color[0]=&a; r.color[1]=&b;
+         for(int k=0;k<2;k++) { r.has_cview[k]=1; r.cview[k]=(view_t){.set_layers=1,.min_layer=(uint16_t)sl,.nlayers=1}; }
+@@ -206,7 +206,7 @@
+ 
+     // Two 3D targets across depth planes 2..5 (nonzero lo exercises depthPlane offset + renderTargetArrayLength).
+     tex_t d0=texture(NVN_TEXTURE_TARGET_3D,NVN_FORMAT_RGBA8,6), d1=texture(NVN_TEXTURE_TARGET_3D,NVN_FORMAT_RGBA8,6);
+-    chain c3={0}; bind(&c3,&pg,3);
++    chain c3={0}; bind_program_op(&c3,&pg,3);
+     for(int z=2;z<6;z++) {
+         p_set_rt r={.n=2}; r.color[0]=&d0; r.color[1]=&d1;
+         for(int k=0;k<2;k++) { r.has_cview[k]=1; r.cview[k]=(view_t){.set_layers=1,.set_target=1,.min_layer=(uint16_t)z,.nlayers=1,.target=NVN_TEXTURE_TARGET_3D}; }
+@@ -266,7 +266,7 @@
+     prog_t pg={0}; make_program(lib,&pg,"red");
+     // Face by face in order 0, 2, 1 so the last original segment is level 1 (not the highest level), exercising last_lv post-run state preservation.
+     const int lorder[3]={0,2,1};
+-    chain c={0}; bind(&c,&pg,3);
++    chain c={0}; bind_program_op(&c,&pg,3);
+     for(int sl=0;sl<6;sl++) for(int i=0;i<3;i++) emit_lv_seg(&c,&t,lorder[i],sl);
+     execute(&c); wait_sm_amp();
+     layers_zero(&t,3,6);
+@@ -279,7 +279,7 @@
+         S.vp[0][2]==4.0f && S.vp[0][3]==4.0f && R.rt.has_cview[0] && R.rt.cview[0].base_level==1 && R.rt.cview[0].min_layer==5);
+ 
+     // Guard 1: same opcode (OP_BIND_UBO) writing different slots across levels must refuse regrouping.
+-    chain bad_slot={0}; bind(&bad_slot,&pg,3);
++    chain bad_slot={0}; bind_program_op(&bad_slot,&pg,3);
+     for(int sl=0;sl<6;sl++) for(int lv=0;lv<3;lv++) {
+         p_bind_buf u={.stage=1,.index=(lv&1),.addr=0,.size=0};
+         emit(&bad_slot,OP_BIND_UBO,&u,sizeof u);
+@@ -299,7 +299,7 @@
+     tex_t disjoint=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1); disjoint.mem=m1; disjoint.L.size=256;
+     mtl_reg_tex(505,&alias,NULL); mtl_reg_tex(506,&disjoint,NULL);
+     for(int use_alias=0;use_alias<2;use_alias++) {
+-        chain bt={0}; bind(&bt,&pg,3);
++        chain bt={0}; bind_program_op(&bt,&pg,3);
+         p_bind_handles h={.stage=1,.first=0,.n=1,.h={use_alias?505u:506u}};
+         for(int sl=0;sl<6;sl++) for(int lv=0;lv<3;lv++) {
+             emit(&bt,OP_BIND_TEX,&h,sizeof h);
+@@ -313,7 +313,7 @@
+ 
+     // Guard 3: 3D texture levels must not enter level grouping.
+     tex_t t3=texture_lv(NVN_TEXTURE_TARGET_3D,NVN_FORMAT_RGBA8,6,2);
+-    chain c3={0}; bind(&c3,&pg,3);
++    chain c3={0}; bind_program_op(&c3,&pg,3);
+     for(int z=0;z<4;z++) for(int lv=0;lv<2;lv++) {
+         p_set_rt r={.n=1}; r.color[0]=&t3; r.has_cview[0]=1;
+         r.cview[0]=(view_t){.set_levels=1,.set_layers=1,.set_target=1,.base_level=(uint8_t)lv,.nlevels=1,.min_layer=(uint16_t)(z>>lv),.nlayers=1,.target=NVN_TEXTURE_TARGET_3D};
+@@ -331,7 +331,7 @@
+         uint64_t reported[2][2];
+         for(int on=0;on<2;on++) {
+             g_rg_mode=on;
+-            chain cv={0}; bind(&cv,&pg,3);
++            chain cv={0}; bind_program_op(&cv,&pg,3);
+             uint64_t type=NVN_COUNTER_TYPE_SAMPLES_PASSED; emit(&cv,OP_RESET_COUNTER,&type,sizeof type);
+             for(int sl=0;sl<6;sl++) for(int i=0;i<3;i++) emit_lv_seg(&cv,&t,lorder[i],sl);
+             emit(&cv,OP_REPORT_COUNTER,&(uint64_t[2]){type,(uint64_t)(uintptr_t)&reported[on][0]},16);
+@@ -349,7 +349,7 @@
+ 
+         uint64_t reported_reset[2]={0,0};
+         uint64_t type=NVN_COUNTER_TYPE_SAMPLES_PASSED;
+-        chain cq={0}; bind(&cq,&pg,3);
++        chain cq={0}; bind_program_op(&cq,&pg,3);
+         for(int sl=0;sl<6;sl++) for(int i=0;i<3;i++) {
+             if(sl==3 && i==0) emit(&cq,OP_RESET_COUNTER,&type,sizeof type);
+             emit_lv_seg(&cq,&t,lorder[i],sl);
+@@ -384,7 +384,7 @@
+     tex_t t=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
+     prog_t pg={0}; NvProg *p=make_program(lib,&pg,"six");
+     p->sh[0]->fn=fn4_note(p->sh[0]->fn,lib,@"v",nil); p->sh[1]->fn=fn4_note(p->sh[1]->fn,lib,@"six",nil); p->sh[1]->rf.color_mask=0x3f;
+-    chain c={0}; bind(&c,&pg,3);
++    chain c={0}; bind_program_op(&c,&pg,3);
+     p_set_rt r={.n=6}; for(int i=0;i<6;i++) { r.color[i]=&t; r.has_cview[i]=1; r.cview[i]=(view_t){.set_layers=1,.min_layer=5-i,.nlayers=1}; }
+     emit(&c,OP_SET_RT,&r,sizeof r); triangle(&c);
+     execute(&c);   // asks for the six pipelines, built in the background: this draw keeps its targets
+@@ -430,7 +430,7 @@
+     tex_t x=texture_lv(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6,2), y=texture_lv(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,12,2);
+     prog_t pg={0}; NvProg *p=make_program(lib,&pg,"six");
+     p->sh[0]->fn=fn4_note(p->sh[0]->fn,lib,@"v",nil); p->sh[1]->fn=fn4_note(p->sh[1]->fn,lib,@"six",nil); p->sh[1]->rf.color_mask=0x3f;
+-    chain c={0}; bind(&c,&pg,3);
++    chain c={0}; bind_program_op(&c,&pg,3);
+     const struct { const tex_t *t; int level, base; } order[6]={{&x,0,0},{&x,1,0},{&y,0,0},{&y,1,0},{&y,0,6},{&y,1,6}};
+     for(int i=0;i<6;i++) { faces_target(&c,order[i].t,order[i].level,order[i].base); triangle(&c); }
+     execute(&c);   // the pipelines, if this program's are not built yet
+@@ -468,9 +468,9 @@
+         chain list={0}; emit(&list,OP_SET_TEX_POOL,&pool,sizeof pool);
+         p_bind_handles h={.stage=1,.n=1,.h={3}};
+         emit(&list,OP_BIND_TEX,&h,sizeof h);
+-        bind(&list,&sample,3); faces_target(&list,&a,0,0); triangle(&list);
+-        bind(&list,&writer,3); rt(&list,&x,-1,NULL); triangle(&list);
+-        bind(&list,&sample,3); faces_target(&list,&c,0,0); triangle(&list);
++        bind_program_op(&list,&sample,3); faces_target(&list,&a,0,0); triangle(&list);
++        bind_program_op(&list,&writer,3); rt(&list,&x,-1,NULL); triangle(&list);
++        bind_program_op(&list,&sample,3); faces_target(&list,&c,0,0); triangle(&list);
+         execute(&list);
+         for(int j=0;j<g_sm_amp_n;j++) for(int k=0;k<2000;k++) {
+             os_unfair_lock_lock(&g_sm_amp_lock); int done=g_sm_amp[j].done; os_unfair_lock_unlock(&g_sm_amp_lock);
+@@ -499,7 +499,7 @@
+     void *mem=NULL; if(posix_memalign(&mem,getpagesize(),getpagesize())) abort(); memset(mem,0,getpagesize()); mtl_pool_add(mem,getpagesize());
+     tex_t t=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1);
+     for(int hazard=0;hazard<2;hazard++) {
+-        chain c={0}; rt(&c,&t,-1,NULL); bind(&c,&pg,3); bind(&c,&cp,32);
++        chain c={0}; rt(&c,&t,-1,NULL); bind_program_op(&c,&pg,3); bind_program_op(&c,&cp,32);
+         p_bind_buf b={.stage=5,.index=0,.addr=(uint64_t)mem,.size=4}; emit(&c,OP_BIND_SSBO,&b,sizeof b);
+ 
+         triangle(&c);
+@@ -539,6 +539,32 @@
+     cs->sh[5]->rf.b[0].kind=NVN_RB_SBUFP;
+     S.ssbo[5][0]=S.ubo[5][0]; nr=0;
+     CHECK("compute storage access cannot precede aliased attachment write",!csh_cs(cs->sh[5],&d,ranges,&nr,&depth));
++    // Exercise the extra read-only path with a synthetic pool. No real dispatch
++    // is encoded for the test shader while its reflection is replaced.
++    nvn_rbind old=cs->sh[5]->rf.b[0];
++    cs->sh[5]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_GMEM};
++    CHECK("raw read cannot move over a linear target",!csh_cs(cs->sh[5],&d,ranges,&nr,&depth));
++    pool_t pool={.mem=mem,.size=getpagesize(),.flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS};
++    tex_t tiled=t; tiled.mem=mem; tiled.pool=&pool; tiled.off=0; tiled.d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE;
++    R.rt.color[0]=&tiled;
++    int enabled=getenv("DM_NVN_CS_HOIST_RO") && !strcmp(getenv("DM_NVN_CS_HOIST_RO"),"1");
++    CHECK("raw read only on opted-in private targets",csh_cs(cs->sh[5],&d,ranges,&nr,&depth)==enabled);
++    cs->sh[5]->rf.b[0].rw=1;
++    CHECK("raw writes retain order",!csh_cs(cs->sh[5],&d,ranges,&nr,&depth));
++    cs->sh[5]->rf.b[0].rw=0;
++    pool.flags=NVN_MEMORY_POOL_FLAGS_CPU_CACHED;
++    CHECK("CPU-visible pool retains order",!csh_cs(cs->sh[5],&d,ranges,&nr,&depth));
++    pool.flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS;
++    tiled.d.flags|=NVN_TEXTURE_FLAGS_SPARSE;
++    CHECK("sparse image retains order",!csh_cs(cs->sh[5],&d,ranges,&nr,&depth));
++    tiled.d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE;
++    R.rt.depth=&linear;
++    CHECK("mixed depth retains order",!csh_cs(cs->sh[5],&d,ranges,&nr,&depth));
++    R.rt.depth=NULL;
++    S.tf_on=1;
++    CHECK("transform feedback retains order",!csh_cs(cs->sh[5],&d,ranges,&nr,&depth));
++    S.tf_on=0;
++    cs->sh[5]->rf.b[0]=old; R.rt.color[0]=&linear;
+     tex_t overlapping=linear; overlapping.serial++; overlapping.mem=(uint8_t *)mem+64; overlapping.L.size=128;
+     mtl_reg_tex(504,&overlapping,NULL); S.tex[5][0]=504;
+     cs->sh[5]->rf.b[0].kind=NVN_RB_TEX; nr=0;
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -22,7 +22,7 @@
+ 	$(MAKE) -C ../../host host_msl GAME=$(GAME)
+ .PHONY: host_msl_force
+ host_msl_force:
+-FW=-framework Metal -framework MetalFX -framework Foundation -framework IOKit -framework QuartzCore -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers
++FW=-framework Metal -framework MetalFX -framework Foundation -framework IOKit -framework QuartzCore -framework CoreVideo -framework IOSurface -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers
+ # Host crash.c is linked in as well: the write-protect unit tests go through the same page-fault hook as production
+ # Tests that #include nvn_mtl.m link the rest of the NVN layer beside it (hle_nvn.c: memory pools, sparse pools, serials) and the host's large stack, with weak stubs of what they need of the host (t_host_stubs.c)
+ MTL_T_DEP=../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
+--- a/dm/host/Makefile
++++ b/dm/host/Makefile
+@@ -92,7 +92,7 @@
+ HOST_CFLAGS = $(CFLAGS) -I../gfx/nvn/include -I$(dir $(MSL_H)) -I../third_party/vulkan-headers/include -I$(dir $(GAME_H)) -I$(VPX) -I$(DAV1D)/include -I$(OPUS)/include -I../third_party/stb_vorbis -fobjc-arc
+ MACOS_SDK := $(shell xcrun --sdk macosx --show-sdk-path 2>/dev/null)
+ HOST_SDK_LIBDIR = $(if $(MACOS_SDK),-L"$(MACOS_SDK)/usr/lib")
+-HOST_FRAMEWORKS = -framework Cocoa -framework Security -framework WebKit -framework UserNotifications -framework QuartzCore -framework Metal -framework MetalFX -framework GameController -framework CoreBluetooth -framework IOBluetooth -framework CoreHaptics -framework IOKit -framework IOUSBHost -framework AudioToolbox -framework CoreAudio -framework AVFAudio -framework CoreFoundation -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework ImageIO -framework UniformTypeIdentifiers -framework Foundation -framework Network
++HOST_FRAMEWORKS = -framework Cocoa -framework Security -framework WebKit -framework UserNotifications -framework QuartzCore -framework Metal -framework MetalFX -framework GameController -framework CoreBluetooth -framework IOBluetooth -framework CoreHaptics -framework IOKit -framework IOUSBHost -framework AudioToolbox -framework CoreAudio -framework AVFAudio -framework CoreFoundation -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework ImageIO -framework UniformTypeIdentifiers -framework Foundation -framework Network
+ HOST_SRC = $(SRC) $(GFX)
+ ifneq ($(filter ../%,$(filter-out ../gfx/%,$(HOST_SRC))),)
+ $(error host sources outside dm/host and dm/gfx need an object rule: $(filter ../%,$(filter-out ../gfx/%,$(HOST_SRC))))
+--- a/dm/host/dm_input.h
++++ b/dm/host/dm_input.h
+@@ -39,6 +39,9 @@
+ // Kept separate from GameController and the phone; used while GameController supplies no fresh motion for that player. DM_MOTION_AXES / ACC_SIGN apply only to GameController.
+ void dm_motion_set_hid(int player, const float acc[3], const float rot[3], uint64_t sample_ns);
+ void dm_motion_clear_hid(int player);
++// Remote player-one motion already converted to the Switch sensor frame.
++void dm_motion_set_stream(const float acc[3], const float rot[3], uint64_t sample_ns);
++void dm_motion_clear_stream(void);
+ // Joy-Cons as devices of their own (a front end that reads Joy-Cons one by one: Switch 2 Joy-Cons, pad_switch2_apple.m): pad p (the same index as dm_pad_set_player's player) holds a left Joy-Con (sides bit 0), a right one (bit 1) or both;
+ // sides 0 is a Pro-style pad again. Each Joy-Con reports its own buttons (NpadButton bits, including the rail buttons) and stick, and its own sensor; the pad's merged state of dm_pad_set_player
+ // stays the fallback for a game that supports no Joy-Con style. The game decides how the Joy-Cons of a pair are used (dual: one npad with two sensors; single: two npads, hle_hid.c)
+--- a/dm/host/front_mac.m
++++ b/dm/host/front_mac.m
+@@ -1,5 +1,6 @@
+ // Mac front end: with DM_WINDOW=1 open a window (CAMetalLayer, for the graphics backend to present frames) + keyboard and controllers → dm_input; the guest runs on a large-stack thread instead and the main thread belongs to AppKit.
+ // Without DM_WINDOW: run the guest on the current thread with the default application task role (front_role.h).
++// DM_STREAM_RELAY runs AppKit and controllers without creating a window.
+ // The window is fullscreen-capable (the green button and ⌃⌘F); DM_FULLSCREEN=1 starts it that way. ⌘Q quits, and so does a controller's Home button held for 2 s and
+ // confirmed with A (home_quit.h); a short press opens the Home menu (Resume, Back to console mode, Quit); the left mouse button is the touchscreen.
+ // Cheats (hle_cheats.c): the Cheats menu's rows toggle, reload (⌘R) and open the cheats folder; its first item "Show Cheats
+@@ -33,6 +34,7 @@
+ #include "controllers_mac.h"
+ #include "input_preferences_mac.h"
+ #include "haptics_apple.h"
++#include "rpduo_motion_mac.h"
+ #include "kbd_hid_mac.h"
+ #include "dm_lan_peers.h"
+ #include "home_quit.h"
+@@ -48,6 +50,7 @@
+ #include <unistd.h>
+ 
+ static CAMetalLayer *g_layer;
++static bool g_stream_relay;
+ static key_map g_keys;         // keyboard bindings (DM_KEYMAP, input_map.h)
+ static key_state g_key_state;  // per-physical-key held state (input_map.h)
+ static front_mac_input g_in = {.key = 1, .kbd_on = 1, .pad_on = 1};   // main thread: keyboard/mouse vs. controller routing across focus, minimize and modals (front_mac_input.h)
+@@ -60,6 +63,7 @@
+ int front_screen_capable_fps(void) { int hz = g_screen_native_fps; return hz > 0 ? hz : g_screen_fps; }
+ static _Atomic CGDirectDisplayID g_screen_id;   // the window's screen (screen_refresh); 0 until the window is up, then the main display stands in
+ int front_display_pixels(int *w, int *h) {
++    if (g_stream_relay) return 0;   // The guest uses the 1080p fallback for an independent relay.
+     CGDirectDisplayID id = g_screen_id; CGDisplayModeRef m = CGDisplayCopyDisplayMode(id ? id : CGMainDisplayID()); if (!m) return 0;
+     int a = (int)CGDisplayModeGetPixelWidth(m), b = (int)CGDisplayModeGetPixelHeight(m); CGDisplayModeRelease(m);
+     if (a <= 0 || b <= 0) return 0;
+@@ -1046,6 +1050,19 @@
+     ((guest_arg *)p)->fn(); LOG("guest thread finished"); exit(0);
+ }
+ 
++static void run_guest_with_appkit(void (*guest)(void)) {
++    // Guest thread: 64 MiB stack (the Switch main thread stack is specified by npdm; the host gives plenty).
++    static guest_arg ga;
++    ga.fn = guest;
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    pthread_attr_setstacksize(&attr, 64u << 20);
++    pthread_t thread;
++    if (pthread_create(&thread, &attr, guest_tramp, &ga)) die("pthread_create guest");
++    pthread_attr_destroy(&attr);
++    [NSApp run];
++}
++
+ // Metal reads MTL_HUD_ENABLED when the process makes its first device, which can be before the window: set from DM_METAL_HUD before main (set in front_run, the HUD did not show)
+ __attribute__((constructor)) static void hud_env(void) { dm_mac_hud_env_init(); }
+ 
+@@ -2096,7 +2113,9 @@
+     static id<NSObject> game_activity;
+     if (!game_activity)
+         game_activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"game"];
+-    if (!getenv("DM_WINDOW")) {
++    const char *relay = getenv("DM_STREAM_RELAY");
++    g_stream_relay = relay && *relay;
++    if (!g_stream_relay && !getenv("DM_WINDOW")) {
+         kern_return_t kr;
+         int role_status = front_windowless_role(getenv("DM_WINDOWLESS_ROLE"), &kr);
+         if (role_status > 0) LOG("front end: applied the default application task role for windowless play");
+@@ -2107,6 +2126,17 @@
+     }
+     @autoreleasepool {
+         [NSApplication sharedApplication];
++        if (g_stream_relay) {
++            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
++            setenv("DM_PAD_BACKGROUND", "1", 1);
++            dm_haptics_apple_init();
++            front_controllers_start();
++            dm_focus_set(1);
++            rpduo_motion_start();
++            LOG("front end: windowless stream relay, system controllers enabled");
++            run_guest_with_appkit(guest);
++            return;
++        }
+         // DM_CURSOR_HIDDEN=1 (see the pointer below) hides it here, before the app takes the front: a hide after the window left the pointer up until it ran. The
+         // launcher's console also yields the front to the game rather than let LaunchServices activate it when it registers, which shows the pointer whatever the app
+         // hid (issue #380)
+@@ -2391,11 +2421,7 @@
+         });
+         display_awake(win.isKeyWindow);   // the window may have become key (makeKeyAndOrderFront above) before these observers were installed
+         input_sync(win.isKeyWindow, win.miniaturized, g_text_box);
+-        // Guest thread: 64 MiB stack (the Switch main thread stack is specified by npdm; the host gives plenty)
+-        static guest_arg ga; ga.fn = guest;
+-        pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64u << 20);
+-        pthread_t th; if (pthread_create(&th, &a, guest_tramp, &ga)) die("pthread_create guest");
+-        [NSApp run];
++        run_guest_with_appkit(guest);
+     }
+ }
+ 
+--- a/dm/host/haptics_apple.m
++++ b/dm/host/haptics_apple.m
+@@ -8,10 +8,14 @@
+ #import <AVFAudio/AVFAudio.h>
+ #else
+ #import <AppKit/AppKit.h>
++#import <GameController/GameController.h>
+ #import <GameController/GCSyntheticDeviceKeys.h>
+ #import <IOKit/IOKitLib.h>
+ #import <IOKit/hid/IOHIDDevice.h>
+ #include "pad_jc1.h"
++#if TARGET_OS_OSX
++#import "rpduo_haptics_mac.h"
++#endif
+ #endif
+ #include <math.h>
+ #include <pthread.h>
+@@ -824,13 +828,25 @@
+     if (s.motor[0].amplitude_low || s.motor[0].amplitude_high || s.motor[1].amplitude_low || s.motor[1].amplitude_high)
+         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40*NSEC_PER_MSEC),queue,^{ native_apply(s,generation,hgen); });
+ }
++#if TARGET_OS_OSX
++static uint64_t direct_haptics_generation;   // haptics queue
++#endif
+ static void apply(dm_haptic_state s) {
++#if !TARGET_OS_IPHONE
++    const uint64_t raw_time = s.player == 0 && rpduo_direct_haptics_enabled() ? rpduo_haptics_now_us() : 0;
++#endif
+     dispatch_queue_t q = queue;
+     uint64_t hgen = atomic_load(&g_haptics_gen);
+     if (!q || atomic_load(&g_haptics_down)) return;
+     dispatch_async(q, ^{ @autoreleasepool {
+         if (atomic_load(&g_haptics_down) || atomic_load(&g_haptics_gen) != hgen) return;
+         if (s.epoch != dm_haptics_epoch(s.player)) return;
++#if !TARGET_OS_IPHONE
++        if (raw_time) {
++            rpduo_direct_haptics_refresh(q, s, ++direct_haptics_generation, &direct_haptics_generation, raw_time);
++            return;   // Do not send a second, lossy copy through the virtual controller.
++        }
++#endif
+         if (sinks[s.player]) { sink_apply(s); return; }   // the player is in range, as channels[] below assumes (hle_haptics.c)
+         if (nativeOutputs[s.player]) { native_apply(s,++outputGeneration[s.player],hgen); return; }
+         NSArray<DmRumbleChannel *> *out = channels[s.player];
+@@ -863,6 +879,11 @@
+     channels[p] = [NSMutableArray new];
+ #if !TARGET_OS_IPHONE
+     ds4_release(p); pro_release(p); erm_hid_release(p);
++    if (!p && rpduo_direct_haptics_enabled()) {
++        dm_haptics_route(p, 1);
++        if (!controller) fprintf(stderr, "haptics: player 1 uses RP Duo direct four-band stream\n");
++        return;
++    }
+ #endif
+     if (sinks[p]) { sink_silence(p); dm_haptics_route(p, 1); return; }
+ #if !TARGET_OS_IPHONE
+@@ -930,6 +951,9 @@
+ }
+ void dm_haptics_apple_set_sink(int p, void (*sink)(const dm_haptic_state *)) {
+     if (!queue || p < 0 || p >= DM_PLAYERS) return;
++#if !TARGET_OS_IPHONE
++    if (!p && rpduo_direct_haptics_enabled()) return;   // Controller changes do not reset the direct output.
++#endif
+     pthread_mutex_lock(&routeLock);
+     dm_haptics_route(p, 0);   // invalidate queued work before changing the output
+     dispatch_sync(queue, ^{ sink_silence(p); sinks[p] = sink; configure(p, controllers[p]); });
+@@ -937,6 +961,9 @@
+ }
+ void dm_haptics_apple_output(int p, id owner, dm_haptics_output output) {
+     if (!queue || p < 0 || p >= DM_PLAYERS) return;
++#if !TARGET_OS_IPHONE
++    if (!p && rpduo_direct_haptics_enabled()) return;   // Controller changes do not reset the direct output.
++#endif
+     if (!owner || !output) { dm_haptics_apple_controller(p,nil); return; }
+     pthread_mutex_lock(&routeLock);
+     if (outputOwners[p] != owner) {
+@@ -954,6 +981,9 @@
+ }
+ void dm_haptics_apple_controller(int p, GCController *controller) {
+     if (!queue || p < 0 || p >= DM_PLAYERS) return;
++#if TARGET_OS_OSX
++    if (!p && rpduo_direct_haptics_enabled()) return;
++#endif
+     pthread_mutex_lock(&routeLock);
+     if (controllers[p] != controller || outputOwners[p]) {
+         controllers[p] = controller;
+@@ -977,6 +1007,13 @@
+ #endif
+     dm_haptics_suspend(reason, on);
+     void (^stop)(void) = ^{
++#if TARGET_OS_OSX
++        if (rpduo_direct_haptics_enabled()) {
++            ++direct_haptics_generation;
++            dm_haptic_state silence = {.player = 0, .epoch = dm_haptics_epoch(0)};
++            rpduo_raw_send(silence, 1, rpduo_haptics_now_us());
++        }
++#endif
+         for (int p = 0; p < DM_PLAYERS; p++) { native_stop(p); for (DmRumbleChannel *c in channels[p]) [c stop]; sink_silence(p); }
+     };
+     if (on) { if (dispatch_get_specific(&queue)) stop(); else dispatch_sync(queue, stop); }
+@@ -1083,8 +1120,10 @@
+         (void)n; dm_haptics_clear(0);
+     }];
+ #else
+-    g_haptics_obs[0] = [nc addObserverForName:NSApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, YES); }];
+-    g_haptics_obs[1] = [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, NO); }];
++    if (!GCController.shouldMonitorBackgroundEvents) {
++        g_haptics_obs[0] = [nc addObserverForName:NSApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, YES); }];
++        g_haptics_obs[1] = [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, NO); }];
++    }
+     g_haptics_obs[2] = [nc addObserverForName:NSApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_haptics_apple_shutdown(); }];
+ #endif
+     if (!g_haptics_atexit) { g_haptics_atexit = 1; atexit(dm_haptics_apple_shutdown); }
+--- a/dm/host/hle_audio.c
++++ b/dm/host/hle_audio.c
+@@ -13,6 +13,13 @@
+ #include "hle_audio_teardown_decl.inc"
+ #if TARGET_OS_IPHONE
+ int dm_ios_output_channels(void);   // front_ios.m: the audio session's output channel count
++#endif
++#if TARGET_OS_OSX
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <time.h>
+ #endif
+ 
+ enum { FMT_PCM16 = 2, STATE_STARTED = 0, STATE_STOPPED = 1, RATE = 48000, STAGED_FRAMES = RATE / 100 };
+@@ -331,6 +338,83 @@
+     }
+ }
+ 
++#if TARGET_OS_OSX
++enum { RELAY_AUDIO_FRAMES = RATE / 200 };
++typedef struct {
++    uint64_t uptime_ns;
++    int16_t samples[RELAY_AUDIO_FRAMES * 2];
++} relay_audio_packet;
++_Static_assert(sizeof(relay_audio_packet) == 968, "unexpected stream audio packet layout");
++
++static int g_audio_relay_fd = -1;
++static struct sockaddr_un g_audio_relay_addr;
++static _Atomic(aout *) g_audio_relay_output;
++
++static void audio_relay_init(void) {
++    const char *path = getenv("DM_STREAM_AUDIO_SOCKET");
++    if (!path || !*path) return;
++    size_t size = strlen(path);
++    if (path[0] != '/' || size >= sizeof g_audio_relay_addr.sun_path) {
++        LOG("[RED] stream audio: invalid Unix socket path");
++        return;
++    }
++    char parent[sizeof g_audio_relay_addr.sun_path];
++    memcpy(parent, path, size + 1);
++    char *last = strrchr(parent, '/');
++    if (last == parent || !last[1]) {
++        LOG("[RED] stream audio: a private socket directory is required");
++        return;
++    }
++    *last = '\0';
++    struct stat st;
++    if (lstat(parent, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077)) {
++        LOG("[RED] stream audio: the socket directory must be private and owned by this user");
++        return;
++    }
++    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
++    if (fd < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) || fcntl(fd, F_SETFL, O_NONBLOCK)) {
++        if (fd >= 0) close(fd);
++        LOG("[RED] stream audio: cannot open the nonblocking Unix socket");
++        return;
++    }
++    g_audio_relay_addr.sun_family = AF_UNIX;
++    memcpy(g_audio_relay_addr.sun_path, path, size + 1);
++    g_audio_relay_addr.sun_len = SUN_LEN(&g_audio_relay_addr);
++    g_audio_relay_fd = fd;
++    LOG("stream audio: sending 48 kHz stereo PCM to the local relay");
++}
++
++static bool audio_relay_enabled(void) {
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    pthread_once(&once, audio_relay_init);
++    return g_audio_relay_fd >= 0;
++}
++
++static bool audio_relay_pull(aout *a) {
++    if (g_audio_relay_fd < 0 || (!a->sink_pcm && a->ch != 1 && a->ch != 2 && a->ch != 6)) return false;
++    // A stream uses one guest audio device. Keep later outputs paced without interleaving their packets.
++    aout *owner = NULL;
++    if (!atomic_compare_exchange_strong(&g_audio_relay_output, &owner, a) && owner != a) return false;
++
++    relay_audio_packet packet;
++    if (!a->sink_pcm && a->ch == 1) {
++        int16_t mono[RELAY_AUDIO_FRAMES];
++        pull(a, (uint8_t *)mono, sizeof mono);
++        for (unsigned i = 0; i < RELAY_AUDIO_FRAMES; i++) {
++            packet.samples[i * 2] = mono[i];
++            packet.samples[i * 2 + 1] = mono[i];
++        }
++    } else {
++        pull_device(a, (uint8_t *)packet.samples, sizeof packet.samples);
++    }
++    packet.uptime_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    // A missing or slow receiver must never stall the game's audio queue.
++    (void)sendto(g_audio_relay_fd, &packet, sizeof packet, MSG_DONTWAIT,
++                 (const struct sockaddr *)&g_audio_relay_addr, g_audio_relay_addr.sun_len);
++    return true;
++}
++#endif
++
+ static _Atomic uint64_t g_render_calls;   // Cumulative sound card callbacks (lifecycle verification: must keep growing after resume)
+ uint64_t dm_audio_render_calls(void) { return atomic_load_explicit(&g_render_calls, memory_order_relaxed); }
+ static unsigned queued_pcm_blocks(const aout *a) {
+@@ -660,8 +744,15 @@
+     while (atomic_load_explicit(&a->null_run, memory_order_acquire)) {
+         t += 5000000; uint64_t now = now_ns();
+         if (t > now) usleep((useconds_t)((t - now) / 1000)); else if (now - t > 100000000) t = now;
++#if TARGET_OS_OSX
++        if (audio_relay_pull(a)) continue;
++#endif
+         pull(a, scratch, bytes);
+     }
++#if TARGET_OS_OSX
++    aout *owner = a;
++    atomic_compare_exchange_strong(&g_audio_relay_output, &owner, NULL);
++#endif
+     return NULL;
+ }
+ // Backend changes; callers hold g_aos_lock. pull() takes no lock, so joining a sink under it cannot deadlock.
+@@ -952,6 +1043,9 @@
+     }
+     a->id = atomic_fetch_add(&nopen, 1);
+     char sb[64]; int use_au = real_audio();
++#if TARGET_OS_OSX
++    if (audio_relay_enabled()) use_au = 0;
++#endif
+     LOG("audio #%d OpenAudioOut %s channels %d %s%s (call site %s)", a->id, name ? name : "(default)", ch, use_au ? "real output" : "silent sink", ev ? "" : ", no release event (the game polls)", site(lr, sb, sizeof sb));
+     // The helper finishes (and is joined) before lifecycle/watchdog readers can find this output.
+     // Keep construction outside g_aos_lock: joining the helper can yield the guest core.
+--- a/dm/host/hle_hid.c
++++ b/dm/host/hle_hid.c
+@@ -983,6 +983,8 @@
+ static live_motion g_joy_motion[DM_PLAYERS][2] = {[0 ... DM_PLAYERS - 1] = {[0 ... 1] = {.mu = PTHREAD_MUTEX_INITIALIZER}}};   // each Joy-Con's own sensor (dm_motion_set_joy)
+ static live_motion g_direct_motion[DM_PLAYERS] = {[0 ... DM_PLAYERS - 1] = {.mu = PTHREAD_MUTEX_INITIALIZER}};
+ static live_motion g_phone_motion = {.mu = PTHREAD_MUTEX_INITIALIZER};
++static live_motion g_stream_motion = {.mu = PTHREAD_MUTEX_INITIALIZER};
++enum { MOTION_SOURCE_STREAM = 3 };
+ static live_motion g_stick_motion = {.mu = PTHREAD_MUTEX_INITIALIZER};
+ int dm_stick_motion_enabled(void) { return atomic_load(&g_stick_motion_on); }
+ void dm_stick_motion_set(int enabled) {
+@@ -1090,7 +1092,7 @@
+     if (g_motion_log && !p && t - m->logged > 1000000000ull) {
+         m->logged = t;
+         LOG("[hid] motion player 1 (%s): acc %+.2f %+.2f %+.2f G, gyro %+.3f %+.3f %+.3f rev/s (flat and still should read acc 0 0 -1)",
+-            source == 1 ? "phone" : source == 2 ? "controller HID" : "controller", m->st.acc[0], m->st.acc[1], m->st.acc[2], m->st.gyro[0], m->st.gyro[1], m->st.gyro[2]);
++            source == 1 ? "phone" : source == 2 ? "controller HID" : source == MOTION_SOURCE_STREAM ? "RP Duo" : "controller", m->st.acc[0], m->st.acc[1], m->st.acc[2], m->st.gyro[0], m->st.gyro[1], m->st.gyro[2]);
+     }
+     motion_store(m, t, now);
+     pthread_mutex_unlock(&m->mu);
+@@ -1098,6 +1100,14 @@
+ void dm_motion_set(int p, const float acc[3], const float rot[3]) { motion_set(p, acc, rot, 0, 0); }
+ void dm_motion_set_switch(int p, const float acc[3], const float rot[3]) { motion_set(p, acc, rot, 1, 0); }
+ void dm_motion_set_hid(int p, const float acc[3], const float rot[3], uint64_t t) { if (t) motion_set(p, acc, rot, 2, t); }
++void dm_motion_set_stream(const float acc[3], const float rot[3], uint64_t t) {
++    if (t) motion_set_to(&g_stream_motion, 0, acc, rot, MOTION_SOURCE_STREAM, t);
++}
++void dm_motion_clear_stream(void) {
++    pthread_mutex_lock(&g_stream_motion.mu);
++    g_stream_motion.last_ns = 0;
++    pthread_mutex_unlock(&g_stream_motion.mu);
++}
+ void dm_motion_set_joy(int p, int side, const float acc[3], const float rot[3], uint64_t t) {
+     if (t && p >= 0 && p < DM_PLAYERS && (side == 0 || side == 1)) { atomic_fetch_or(&g_joy_reported[p], 1u << side); motion_set_to(&g_joy_motion[p][side], p, acc, rot, 2, t); }
+ }
+@@ -1179,6 +1189,7 @@
+         }
+         if (t > newest) { newest = t; best = m; }
+     }
++    if (!best && !p && motion_copy(&g_stream_motion, NULL)) best = &g_stream_motion;
+     if (!best && !p && g_phone_mode < 0 && motion_copy(&g_phone_motion, NULL)) best = &g_phone_motion;
+     if (best && out && !motion_copy(best, out)) best = NULL;   // gone stale since: none
+     return best;
+--- /dev/null
++++ b/dm/host/rpduo_haptics_mac.h
+@@ -0,0 +1,108 @@
++// Forward each NX2Apple motor and frequency band before adapting it to a controller.
++#pragma once
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++#include <dispatch/dispatch.h>
++#include "hle_haptics.h"
++
++#define RPDUO_DIRECT_HAPTICS_SOCKET "direct-haptics.sock"
++#define RPDUO_DIRECT_HAPTICS_TTL_US 90000u
++#define RPDUO_DIRECT_HAPTICS_REFRESH_MS 30u
++
++static inline int rpduo_direct_haptics_enabled(void) {
++    const char *setting = getenv("DM_RP_DUO_RAW_HAPTICS");
++    return setting && !strcmp(setting, "1");
++}
++
++static inline int rpduo_address(struct sockaddr_un *addr, const char *name) {
++    char dir[96];
++    struct stat st;
++    snprintf(dir, sizeof dir, "/private/tmp/rpduo-stream-%u", getuid());
++    if (mkdir(dir, 0700) && errno != EEXIST) return 0;
++    if (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0777) != 0700) return 0;
++    memset(addr, 0, sizeof *addr);
++    addr->sun_family = AF_UNIX;
++    int n = snprintf(addr->sun_path, sizeof addr->sun_path, "%s/%s", dir, name);
++    return n > 0 && (size_t)n < sizeof addr->sun_path;
++}
++
++static inline int rpduo_socket(void) {
++    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
++    if (fd >= 0 && (fcntl(fd, F_SETFL, O_NONBLOCK) || fcntl(fd, F_SETFD, FD_CLOEXEC))) {
++        close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++static inline uint64_t rpduo_haptics_now_us(void) {
++    return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000;
++}
++
++static inline void rpduo_raw_pack(unsigned char frame[64], dm_haptic_state state, uint32_t serial, uint64_t epoch, uint64_t now, uint32_t ttl) {
++    memcpy(frame, "RPH1\1\0\0\0", 8);
++    frame[6] = (unsigned char)state.player;
++    memcpy(frame + 8, &serial, 4);
++    memcpy(frame + 12, &epoch, 8);
++    memcpy(frame + 20, &now, 8);
++    memcpy(frame + 28, &ttl, 4);
++    _Static_assert(sizeof state.motor == 32, "raw motor payload");
++    memcpy(frame + 32, state.motor, sizeof state.motor);
++}
++
++static inline int rpduo_raw_send(dm_haptic_state state, int direct, uint64_t timestamp_us) {
++    static int fds[2] = {-1, -1};
++    static uint32_t seq[2];
++    static uint64_t source_epoch[2];
++    struct sockaddr_un addr;
++    if (!rpduo_address(&addr, direct ? RPDUO_DIRECT_HAPTICS_SOCKET : "haptics.sock")) return 0;
++    if (fds[direct] < 0) fds[direct] = rpduo_socket();
++    if (fds[direct] < 0) return 0;
++    if (!source_epoch[direct]) source_epoch[direct] = timestamp_us;
++    unsigned char frame[64];
++    uint32_t ttl = direct ? RPDUO_DIRECT_HAPTICS_TTL_US : 200000;
++    rpduo_raw_pack(frame, state, ++seq[direct], source_epoch[direct] + state.epoch, timestamp_us, ttl);
++    return sendto(fds[direct], frame, sizeof frame, 0, (struct sockaddr *)&addr, sizeof addr) == sizeof frame;
++}
++
++static inline int rpduo_raw_active(dm_haptic_state state) {
++    return state.motor[0].amplitude_low || state.motor[0].amplitude_high ||
++           state.motor[1].amplitude_low || state.motor[1].amplitude_high;
++}
++
++static void rpduo_direct_haptics_refresh(dispatch_queue_t q, dm_haptic_state state, uint64_t version,
++                                         const uint64_t *current, uint64_t timestamp_us) {
++    if (version != *current || state.epoch != dm_haptics_epoch(state.player)) return;
++    // Stale queued effects must not begin after a dispatch stall. Silence is always allowed through.
++    int active = rpduo_raw_active(state);
++    uint64_t now = rpduo_haptics_now_us();
++    if (timestamp_us > now) timestamp_us = now;
++    if (active && now - timestamp_us >= RPDUO_DIRECT_HAPTICS_TTL_US) return;
++    static unsigned sent, dropped;
++    if (rpduo_raw_send(state, 1, active ? timestamp_us : now)) {
++        ++sent;
++        if (getenv("DM_RUMBLE_LOG") && (sent <= 10 || sent % 300 == 0))
++            fprintf(stderr, "haptics: RP Duo direct packet #%u %s at source_us=%llu age_us=%llu L %.3f/%.1f %.3f/%.1f R %.3f/%.1f %.3f/%.1f\n",
++                    sent, active ? "active" : "stop", (unsigned long long)timestamp_us, (unsigned long long)(now - timestamp_us),
++                    state.motor[0].amplitude_low, state.motor[0].frequency_low, state.motor[0].amplitude_high, state.motor[0].frequency_high,
++                    state.motor[1].amplitude_low, state.motor[1].frequency_low, state.motor[1].amplitude_high, state.motor[1].frequency_high);
++    } else {
++        ++dropped;
++        if (dropped == 1 || (getenv("DM_RUMBLE_LOG") && dropped % 300 == 0))
++            fprintf(stderr, "haptics: RP Duo direct socket unavailable (packets dropped %u)\n", dropped);
++    }
++    if (active) {
++        uint64_t due_us = now + RPDUO_DIRECT_HAPTICS_REFRESH_MS * 1000u;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, RPDUO_DIRECT_HAPTICS_REFRESH_MS * NSEC_PER_MSEC), q, ^{
++            rpduo_direct_haptics_refresh(q, state, version, current, due_us);
++        });
++    }
++}
+--- /dev/null
++++ b/dm/host/rpduo_motion_mac.h
+@@ -0,0 +1,131 @@
++// The direct session's player-one motion from Sunshine's local GameStream receiver.
++#pragma once
++#include <math.h>
++#include <sys/file.h>
++#include "dm_input.h"
++#include "rpduo_haptics_mac.h"  // shared private socket setup
++
++#define RPDUO_MOTION_MAX_AGE_NS UINT64_C(150000000)
++#define RPDUO_MOTION_LEASE_NS UINT64_C(250000000)
++#define RPDUO_MOTION_GYRO_HOLD_NS UINT64_C(100000000)
++#define RPDUO_MOTION_REFRESH_NS UINT64_C(50000000)
++enum { RPDUO_MOTION_BYTES = 32, RPDUO_MOTION_ACCEL = 1, RPDUO_MOTION_GYRO = 2, RPDUO_MOTION_RESET = 3, RPDUO_MOTION_LEASE = 4 };
++
++typedef struct {
++    uint64_t reset_ns, lease_ns, accel_ns, gyro_ns, published_ns;
++    float accel[3], gyro[3];
++    int gyro_was_active;
++} rpduo_motion_state;
++
++static inline int rpduo_motion_fresh(uint64_t now, uint64_t sample, uint64_t max_age) {
++    return sample && sample <= now && now - sample < max_age;
++}
++
++static inline void rpduo_motion_reset(rpduo_motion_state *s, uint64_t timestamp) {
++    if (s->published_ns) dm_motion_clear_stream();
++    *s = (rpduo_motion_state){.reset_ns = timestamp};
++}
++
++static inline void rpduo_motion_publish(rpduo_motion_state *s, uint64_t now, uint64_t timestamp) {
++    if ((!s->accel_ns && !s->gyro_ns) || !rpduo_motion_fresh(now, s->lease_ns, RPDUO_MOTION_LEASE_NS) || timestamp <= s->published_ns) return;
++    static const float flat[3] = {0, 0, -1}, idle[3] = {0, 0, 0};
++    int gyro_fresh = rpduo_motion_fresh(timestamp, s->gyro_ns, RPDUO_MOTION_GYRO_HOLD_NS);
++    dm_motion_set_stream(s->accel_ns ? s->accel : flat, gyro_fresh ? s->gyro : idle, timestamp);
++    s->published_ns = timestamp;
++    s->gyro_was_active = gyro_fresh && (s->gyro[0] || s->gyro[1] || s->gyro[2]);
++}
++
++static inline void rpduo_motion_expire(rpduo_motion_state *s, uint64_t now) {
++    if (s->lease_ns && !rpduo_motion_fresh(now, s->lease_ns, RPDUO_MOTION_LEASE_NS)) {
++        rpduo_motion_reset(s, s->lease_ns + RPDUO_MOTION_LEASE_NS - 1);
++    }
++}
++
++static inline void rpduo_motion_tick(rpduo_motion_state *s, uint64_t now) {
++    rpduo_motion_expire(s, now);
++    // GameStream suppresses repeated sensor triples. Keep a stationary tilt live with the
++    // last accelerometer sample, and stop integrating a rotation if the gyro goes quiet.
++    if (!s->published_ns || now - s->published_ns >= RPDUO_MOTION_REFRESH_NS ||
++        (s->gyro_was_active && !rpduo_motion_fresh(now, s->gyro_ns, RPDUO_MOTION_GYRO_HOLD_NS))) {
++        rpduo_motion_publish(s, now, now);
++    }
++}
++
++static inline void rpduo_motion_receive(rpduo_motion_state *s, const unsigned char *bytes, size_t size, uint64_t now) {
++    rpduo_motion_expire(s, now);
++    if (size != RPDUO_MOTION_BYTES || memcmp(bytes, "RPM1", 4) || bytes[5] || bytes[6] || bytes[7] ||
++        bytes[28] || bytes[29] || bytes[30] || bytes[31]) return;
++    uint64_t timestamp;
++    memcpy(&timestamp, bytes + 8, sizeof timestamp);   // both local processes are little endian
++    if (!rpduo_motion_fresh(now, timestamp, RPDUO_MOTION_MAX_AGE_NS) || timestamp <= s->reset_ns) return;
++    unsigned type = bytes[4];
++    if (type == RPDUO_MOTION_RESET || type == RPDUO_MOTION_LEASE) {
++        static const unsigned char zero[12];
++        if (memcmp(bytes + 16, zero, sizeof zero)) return;
++        if (type == RPDUO_MOTION_RESET) {
++            if (timestamp >= s->lease_ns && timestamp >= s->accel_ns && timestamp >= s->gyro_ns) rpduo_motion_reset(s, timestamp);
++        } else if (timestamp > s->lease_ns) {
++            s->lease_ns = timestamp;
++            rpduo_motion_tick(s, now);
++        }
++        return;
++    }
++    if (type != RPDUO_MOTION_ACCEL && type != RPDUO_MOTION_GYRO) return;
++    uint64_t *last = type == RPDUO_MOTION_ACCEL ? &s->accel_ns : &s->gyro_ns;
++    if (timestamp <= *last) return;
++    float values[3];
++    memcpy(values, bytes + 16, sizeof values);
++    const float limit = type == RPDUO_MOTION_ACCEL ? 256.0f : 4096.0f;
++    for (unsigned i = 0; i < 3; i++) if (!isfinite(values[i]) || fabsf(values[i]) > limit) return;
++    float *out = type == RPDUO_MOTION_ACCEL ? s->accel : s->gyro;
++    // GameStream uses (right, out, down), Switch uses (right, up, out).
++    // The engine takes gravity in G and rotation in radians/s.
++    const float scale = type == RPDUO_MOTION_ACCEL ? -1.0f / 9.80665f : (float)(M_PI / 180.0);
++    out[0] = values[0] * scale;
++    out[1] = -values[2] * scale;
++    out[2] = values[1] * scale;
++    *last = timestamp;
++    rpduo_motion_publish(s, now, timestamp);
++}
++
++static inline void rpduo_motion_start(void) {
++    const char *option = getenv("DM_RP_DUO_MOTION");
++    if (!option) option = getenv("RPDUO_MOTION_RELAY");
++    const char *motion = getenv("DM_MOTION");
++    if (!option || strcmp(option, "1") || (motion && !atoi(motion))) return;
++    struct sockaddr_un addr;
++    if (!rpduo_address(&addr, "motion.sock")) return;
++    char lock_path[sizeof addr.sun_path + 6];
++    snprintf(lock_path, sizeof lock_path, "%s.lock", addr.sun_path);
++    int lock = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
++    if (lock < 0) return;
++    if (flock(lock, LOCK_EX | LOCK_NB)) { close(lock); return; }
++    int fd = rpduo_socket();
++    if (fd < 0) { close(lock); return; }
++    struct stat st;
++    if ((!lstat(addr.sun_path, &st) && (!S_ISSOCK(st.st_mode) || st.st_uid != getuid() || unlink(addr.sun_path))) ||
++        bind(fd, (struct sockaddr *)&addr, sizeof addr) || chmod(addr.sun_path, 0600)) {
++        close(fd);
++        close(lock);
++        return;
++    }
++    // The socket and lock last until the game exits. The next owner removes a stale socket.
++    dispatch_queue_t queue = dispatch_queue_create("dm.rpduo.motion", DISPATCH_QUEUE_SERIAL);
++    static dispatch_source_t reader, expiry;
++    static rpduo_motion_state state;
++    reader = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, queue);
++    expiry = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
++    dispatch_source_set_event_handler(reader, ^{
++        for (unsigned i = 0; i < 64; i++) {
++            unsigned char bytes[RPDUO_MOTION_BYTES + 1];
++            ssize_t size = recv(fd, bytes, sizeof bytes, 0);
++            if (size < 0) break;
++            rpduo_motion_receive(&state, bytes, (size_t)size, now_ns());
++        }
++    });
++    dispatch_source_set_timer(expiry, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC), 25 * NSEC_PER_MSEC, NSEC_PER_MSEC);
++    dispatch_source_set_event_handler(expiry, ^{ rpduo_motion_tick(&state, now_ns()); });
++    dispatch_resume(reader);
++    dispatch_resume(expiry);
++    LOG("front end: RP Duo motion relay enabled for player 1");
++}
